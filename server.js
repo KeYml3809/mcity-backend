@@ -2930,7 +2930,7 @@ async function syncMangaAndChapterToSupabaseGateway(mangaRecord, chapterRecord) 
           cover: String(mangaRecord.cover || ''),
           description: String(mangaRecord.description || ''),
           is_hidden: false,
-          tags: Array.isArray(mangaRecord.tags) ? mangaRecord.tags : ['ВК', 'Манхва'],
+          tags: Array.isArray(mangaRecord.tags) ? mangaRecord.tags : ['Манхва'],
           chapters_count: Number(mangaRecord.chapters_count || 0),
         }]),
       });
@@ -3082,7 +3082,7 @@ async function runVkArticlesImport({
                VALUES ($1, $2, $3, $4, $5, FALSE, $6::jsonb)
                ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title
                RETURNING id, title, cover, author, description`,
-              [newMangaId, entry.mangaTitle, authorLabel, tgCoverUrl, descText, JSON.stringify(['ВК', 'Манхва'])]
+              [newMangaId, entry.mangaTitle, authorLabel, tgCoverUrl, descText, JSON.stringify(['Манхва'])]
             );
             dbManga = insM.rows[0] || { id: newMangaId, title: entry.mangaTitle, cover: tgCoverUrl, author: authorLabel, description: descText };
           } catch (_) {
@@ -3702,12 +3702,16 @@ async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
     }
   }
 
-  const cleanTags =
+  const rawTagsSource =
     existing && Array.isArray(existing.tags) && existing.tags.length > 0
-      ? existing.tags.map((t) => String(t || '').trim()).filter(Boolean)
+      ? existing.tags
       : Array.isArray(parsedManga.tags)
-        ? parsedManga.tags.map((t) => String(t || '').trim()).filter(Boolean)
+        ? parsedManga.tags
         : ['Yamiko'];
+  const filteredTags = rawTagsSource
+    .map((t) => String(t || '').trim())
+    .filter((t) => t && t.toLowerCase() !== 'вк');
+  const cleanTags = filteredTags.length > 0 ? filteredTags : ['Yamiko'];
 
   const mangaRow = {
     id: targetId,
@@ -3803,35 +3807,18 @@ async function ymSaveAndSyncChapter(mangaId, mangaTitle, chapterSeq, chapterTitl
   );
 
   if (existingByNum.rows.length > 0) {
-    try {
-      await pool.query(
-        `UPDATE public.chapters
-         SET title = $3, pages = $4::jsonb, source_library = 'Yamiko'
-         WHERE manga_id = $1 AND chapter_number = $2`,
-        [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages]
-      );
-    } catch (_) {
-      await pool.query(
-        `UPDATE public.chapters
-         SET title = $3, pages = $4::jsonb
-         WHERE manga_id = $1 AND chapter_number = $2`,
-        [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages]
-      );
-    }
+    await pool.query(
+      `UPDATE public.chapters
+       SET title = $3, pages = $4::jsonb, source_library = 'Yamiko'
+       WHERE manga_id = $1 AND chapter_number = $2`,
+      [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages]
+    );
   } else {
-    try {
-      await pool.query(
-        `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library)
-         VALUES ($1, $2, $3, $4::jsonb, 'Yamiko')`,
-        [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages]
-      );
-    } catch (_) {
-      await pool.query(
-        `INSERT INTO public.chapters (manga_id, chapter_number, title, pages)
-         VALUES ($1, $2, $3, $4::jsonb)`,
-        [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages]
-      );
-    }
+    await pool.query(
+      `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library)
+       VALUES ($1, $2, $3, $4::jsonb, 'Yamiko')`,
+      [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages]
+    );
   }
 
   const countRes = await pool.query(
@@ -3840,20 +3827,16 @@ async function ymSaveAndSyncChapter(mangaId, mangaTitle, chapterSeq, chapterTitl
   );
   const realCount = countRes.rows[0] ? Number(countRes.rows[0].chapters_count || 0) : undefined;
 
-  try {
-    await syncMangaAndChapterToSupabaseGateway(
-      realCount !== undefined ? { id: String(mangaId), title: mangaTitle, chapters_count: realCount } : null,
-      {
-        manga_id: String(mangaId),
-        chapter_number: Number(chapterSeq),
-        title: chapterTitle,
-        pages: storedPages,
-        source_library: 'Yamiko',
-      }
-    );
-  } catch (sbErr) {
-    console.warn('[Yamiko Import] Предупреждение синхронизации Supabase:', sbErr && sbErr.message ? sbErr.message : sbErr);
-  }
+  await syncMangaAndChapterToSupabaseGateway(
+    realCount !== undefined ? { id: String(mangaId), title: mangaTitle, chapters_count: realCount } : null,
+    {
+      manga_id: String(mangaId),
+      chapter_number: Number(chapterSeq),
+      title: chapterTitle,
+      pages: storedPages,
+      source_library: 'Yamiko',
+    }
+  );
 }
 
 async function runYamikoImport({
@@ -4098,43 +4081,24 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: 'Internal server error' });
 });
 
-// --- Автозапуск импорта yamiko.me при старте сервера ---
-// Запускается автоматически при каждом старте сервера (отключается только при YAMIKO_AUTO_IMPORT=false или 0)
-function scheduleYamikoStartupImport() {
-  const flag = String(process.env.YAMIKO_AUTO_IMPORT ?? 'true').trim().toLowerCase();
-  if (flag === 'false' || flag === '0') {
-    console.log('[Yamiko Auto-Import] Отключён переменной YAMIKO_AUTO_IMPORT');
-    return;
-  }
-
+// --- Автозапуск импорта yamiko.me при старте сервера (если включён YAMIKO_AUTO_IMPORT=true) ---
+if (String(process.env.YAMIKO_AUTO_IMPORT || '').trim().toLowerCase() === 'true') {
   const autoStartUrl = String(process.env.YAMIKO_START_URL || 'https://yamiko.me').trim();
-  const autoMaxMangas = Math.max(1, Math.min(25, Number(process.env.YAMIKO_MAX_MANGAS || 3) || 3));
-  const autoMaxChapters = Math.max(1, Math.min(50, Number(process.env.YAMIKO_MAX_CHAPTERS || 3) || 3));
-  const autoMaxCatalogPages = Math.max(1, Math.min(5, Number(process.env.YAMIKO_MAX_CATALOG_PAGES || 1) || 1));
-
+  const autoMaxMangas = Number(process.env.YAMIKO_MAX_MANGAS || 3);
+  const autoMaxChapters = Number(process.env.YAMIKO_MAX_CHAPTERS || 2);
+  const autoMaxCatalogPages = Number(process.env.YAMIKO_MAX_CATALOG_PAGES || 1);
   setTimeout(() => {
-    console.log(`[Yamiko Auto-Import] Запуск с ${autoStartUrl} (mangas=${autoMaxMangas}, chapters=${autoMaxChapters})`);
     runYamikoImport({
       urls: [autoStartUrl],
       maxMangas: autoMaxMangas,
       maxCatalogPages: autoMaxCatalogPages,
       maxChapters: autoMaxChapters,
-    })
-      .then((rep) => {
-        console.log('[Yamiko Auto-Import] Завершён:', JSON.stringify({
-          discovered: rep && rep.discoveredMangaUrls ? rep.discoveredMangaUrls.length : 0,
-          createdMangas: rep && rep.createdMangas ? rep.createdMangas.length : 0,
-          addedChapters: rep && rep.addedChapters ? rep.addedChapters.length : 0,
-          errors: rep && rep.errors ? rep.errors : [],
-        }));
-      })
-      .catch((err) => {
-        console.error('[Yamiko Auto-Import] Ошибка выполнения:', err && err.message ? err.message : err);
-      });
-  }, 3500);
+    }).catch((err) => {
+      console.error('[Yamiko Auto-Import on start]:', err && err.message ? err.message : err);
+    });
+  }, 4000);
 }
 
 app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
-  scheduleYamikoStartupImport();
 });
