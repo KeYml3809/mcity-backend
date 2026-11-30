@@ -3794,6 +3794,13 @@ async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
   return ymSortChapterPageUrls(images);
 }
 
+function ymIsBrokenOrExternalCover(coverVal) {
+  const s = String(coverVal || '').trim();
+  if (!s) return true;
+  if (s.startsWith('/api/proxy-image') || s.startsWith('/uploads/')) return false;
+  return /^https?:\/\//i.test(s);
+}
+
 async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
   const { rows: allMangas } = await pool.query(
     'SELECT id, title, cover, author, description, tags, chapters_count FROM public.mangas'
