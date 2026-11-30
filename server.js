@@ -4,6 +4,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const cheerio = require('cheerio');
 const { Pool } = require('pg');
 require('dotenv').config();
 
@@ -235,7 +236,6 @@ app.get('/api/friends', async (req, res) => {
       )
     );
 
-    // Также учитываем принятые заявки на случай, если запись была только в friend_requests
     try {
       const acceptedReqRes = await pool.query(
         `SELECT sender_id, receiver_id
@@ -484,7 +484,6 @@ app.post('/api/upload-page', async (req, res) => {
       safeName = `${safeName}.webp`;
     }
 
-    // Подарки, рамки (аватара, карточек, категорий) и запросы с asDocument отправляем в Telegram как файл (sendDocument), чтобы сохранить PNG и прозрачный фон
     const shouldSendAsDocument =
       Boolean(asDocument || sendAsDocument) ||
       /^(gift|avatar_frame|card_frame|frame)_/i.test(safeName);
@@ -1926,7 +1925,6 @@ async function getUserCoinsRecord(userId) {
       updatedAt: rows[0].updated_at ? new Date(rows[0].updated_at).toISOString() : new Date().toISOString(),
     };
   }
-  // Миграция/инициализация из user_inventory, если строка уже была там
   let initialCoins = 0;
   try {
     await ensureUserInventoryTable();
@@ -2490,7 +2488,6 @@ app.post('/api/admin/set-role', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Нельзя снять права у главного администратора.' });
     }
 
-    // Обновляем role в public.users
     try {
       if (finalUid && finalEmail) {
         await pool.query(
@@ -2506,7 +2503,6 @@ app.post('/api/admin/set-role', async (req, res) => {
       console.warn('POST /api/admin/set-role users update:', e.message || e);
     }
 
-    // Обновляем глобальный конфиг admin_users
     const cfg = await getAdminUsersConfig();
     const emailsSet = new Set(cfg.emails);
     const idsSet = new Set(cfg.userIds);
@@ -2538,9 +2534,8 @@ app.post('/api/admin/set-role', async (req, res) => {
   }
 });
 
-
 // ============================================================================
-// ПРОКСИ-ШЛЮЗ ДЛЯ ОБРАЩЕНИЯ К ТАБЛИЦАМ SUPABASE ЧЕРЕЗ БЭКЕНД (БЕЗ УТЕЧКИ КЛЮЧЕЙ НА ФРОНТ)
+// ПРОКСИ-ШЛЮЗ ДЛЯ ОБРАЩЕНИЯ К ТАБЛИЦАМ SUPABASE ЧЕРЕЗ БЭКЕНД
 // ============================================================================
 const SUPABASE_GATEWAY_URL = String(
   process.env.SUPABASE_URL || 'https://frxftmxdmjttldtrplmh.supabase.co'
@@ -2687,7 +2682,6 @@ app.post('/api/db/query', async (req, res) => {
     }
 
     if (!upstream.ok) {
-      // В PostgREST при maybeSingle и отсутствии строк возвращается PGRST116 (406)
       if (body.maybeSingle && upstream.status === 406) {
         return res.json({ data: null, error: null });
       }
@@ -2946,7 +2940,7 @@ async function syncMangaAndChapterToSupabaseGateway(mangaRecord, chapterRecord) 
           chapter_number: Number(chapterRecord.chapter_number),
           title: String(chapterRecord.title),
           pages: Array.isArray(chapterRecord.pages) ? chapterRecord.pages : [],
-          source_library: 'VK Article',
+          source_library: chapterRecord.source_library || 'VK Article',
         }]),
       });
     } catch (_) {}
@@ -3058,7 +3052,6 @@ async function runVkArticlesImport({
         const mangaKey = vkNormalizeTitleKey(entry.mangaTitle) || `vk_manga_${Math.abs(Number(entry.ownerId || 0))}`;
         let dbManga = mangaByKey.get(mangaKey);
 
-        // Если манги ещё нет на сайте — создаём её и сохраняем обложку в Telegram
         if (!dbManga) {
           let tgCoverUrl = '';
           if (entry.coverRaw) {
@@ -3101,7 +3094,6 @@ async function runVkArticlesImport({
           await syncMangaAndChapterToSupabaseGateway(dbManga, null);
         }
 
-        // Проверяем, не загружена ли уже эта глава
         const { rows: existingChaps } = await pool.query(
           'SELECT chapter_number, title FROM public.chapters WHERE manga_id = $1 ORDER BY chapter_number ASC',
           [String(dbManga.id)]
@@ -3131,7 +3123,6 @@ async function runVkArticlesImport({
           continue;
         }
 
-        // Скачиваем страницу статьи ВК и извлекаем изображения глав
         const artRes = await fetch(entry.articleUrl, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -3150,7 +3141,6 @@ async function runVkArticlesImport({
           continue;
         }
 
-        // Загружаем каждую страницу в Telegram
         const tgPages = [];
         for (let pIdx = 0; pIdx < rawPageUrls.length; pIdx++) {
           const fileTag = `${dbManga.id}_vk${entry.articleId}_p${pIdx + 1}`;
@@ -3236,6 +3226,565 @@ app.get('/api/admin/vk-import/status', (_req, res) => {
     running: isVkImportRunning,
     lastRunAt: vkImportLastRunAt,
     lastSummary: vkImportLastSummary,
+  });
+});
+
+// ============================================================================
+// ЗЕРКАЛИРОВАНИЕ МАНГИ И ГЛАВ ИЗ YAMIKO.ME В БД И TELEGRAM
+// ============================================================================
+let isYamikoImportRunning = false;
+let yamikoImportLastRunAt = null;
+let yamikoImportLastSummary = null;
+
+const ymSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const ymJitter = (baseMs) => ymSleep(baseMs + Math.floor(Math.random() * 450));
+
+function ymToAbsUrl(baseUrl, raw) {
+  if (!raw) return '';
+  const cleaned = String(raw).trim().replace(/&amp;/g, '&');
+  if (!cleaned || cleaned.startsWith('data:') || cleaned.startsWith('blob:')) return '';
+  try {
+    return new URL(cleaned, baseUrl).href;
+  } catch {
+    return '';
+  }
+}
+
+function ymNormalizeMangaTitleKey(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, ' ')
+    .replace(/[^a-zа-я0-9]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function ymNormalizeChapterTitleKey(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/\b(?:глава|главы|гл\.?|chapter|ch\.?|том|vol\.?)\b/gi, ' ')
+    .replace(/[^a-zа-я0-9.]+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function ymParseChapterNumber(text) {
+  const m = String(text || '').match(/(?:глав[аые]?|гл\.?|ch(?:apter)?)\s*[#№:.-]?\s*(\d+(?:[.,]\d+)?)/i);
+  if (m) {
+    const val = parseFloat(m[1].replace(',', '.'));
+    return Number.isFinite(val) ? val : null;
+  }
+  const fallback = String(text || '').match(/(?:^|\s|#|№)(\d+(?:[.,]\d+)?)(?:\s|$|:|-)/);
+  if (fallback) {
+    const val = parseFloat(fallback[1].replace(',', '.'));
+    return Number.isFinite(val) ? val : null;
+  }
+  return null;
+}
+
+function ymBuildPagesSignature(pages) {
+  const arr = Array.isArray(pages) ? pages.filter(Boolean) : [];
+  if (!arr.length) return '';
+  const first = String(arr[0]).split('?')[0];
+  const last = String(arr[arr.length - 1]).split('?')[0];
+  return `${arr.length}:${first}:${last}`;
+}
+
+async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+      'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+      'Referer': referer,
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} при запросе ${url}`);
+  }
+  return res.text();
+}
+
+async function ymMirrorImage(imageUrl, fileTag, referer = 'https://yamiko.me/') {
+  if (!imageUrl) return '';
+  if (imageUrl.startsWith('/api/proxy-image') || imageUrl.startsWith('/uploads/')) {
+    return imageUrl;
+  }
+
+  const res = await fetch(imageUrl, {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      'Referer': referer,
+      'Accept': 'image/webp,image/png,image/jpeg,image/*,*/*',
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} при скачивании картинки`);
+  }
+
+  const mimeType = (res.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
+  const buffer = Buffer.from(await res.arrayBuffer());
+  if (!buffer.length) {
+    throw new Error('Пустой файл изображения');
+  }
+
+  const ext =
+    mimeType === 'image/png' ? 'png' :
+    mimeType === 'image/webp' ? 'webp' :
+    mimeType === 'image/gif' ? 'gif' : 'jpg';
+  const safeName = `${String(fileTag || Date.now()).replace(/[^a-zA-Z0-9._-]/g, '_')}.${ext}`;
+
+  if (TG_BOT_TOKEN && TG_STORAGE_CHAT_ID) {
+    const tgFileId = await uploadBufferToTelegram(buffer, safeName, mimeType, { asDocument: false });
+    if (tgFileId) {
+      return `/api/proxy-image?file_id=${encodeURIComponent(tgFileId)}`;
+    }
+  }
+
+  const diskName = `${Date.now()}-${Math.round(Math.random() * 1e9)}-${safeName}`;
+  await fs.promises.writeFile(path.join(tgMediaDir, diskName), buffer);
+  return `/uploads/tg-media/${diskName}`;
+}
+
+async function ymParseMangaPage(mangaUrl) {
+  const html = await ymFetchHtml(mangaUrl, 'https://yamiko.me/catalog');
+  const $ = cheerio.load(html);
+
+  const title =
+    $('h1').first().text().trim() ||
+    $('meta[property="og:title"]').attr('content')?.trim() ||
+    'Без названия';
+
+  const description =
+    $('[class*="description"], [class*="synopsis"], [itemprop="description"]')
+      .first()
+      .text()
+      .trim() ||
+    $('meta[property="og:description"]').attr('content')?.trim() ||
+    '';
+
+  const coverRaw =
+    $('meta[property="og:image"]').attr('content') ||
+    $('[class*="cover"] img, [class*="poster"] img, main img').first().attr('data-src') ||
+    $('[class*="cover"] img, [class*="poster"] img, main img').first().attr('src');
+  const coverUrl = ymToAbsUrl(mangaUrl, coverRaw);
+
+  const author =
+    $('[class*="author"], [itemprop="author"]').first().text().trim() || 'Yamiko';
+
+  const tags = [];
+  $('[class*="genre"] a, [class*="tag"] a, a[href*="/genre"], a[href*="/tag"]').each((_, el) => {
+    const t = $(el).text().trim().replace(/^#/, '');
+    if (t && t.length <= 32 && !tags.includes(t)) {
+      tags.push(t);
+    }
+  });
+
+  const chaptersByKey = new Map();
+  $('a[href*="/chapter/"]').each((_, el) => {
+    const href = $(el).attr('href');
+    const absUrl = ymToAbsUrl(mangaUrl, href);
+    if (!absUrl || !absUrl.includes('/chapter/')) return;
+
+    const label = $(el).text().trim().replace(/\s+/g, ' ');
+    const num = ymParseChapterNumber(label) ?? ymParseChapterNumber(absUrl);
+    const normTitle = ymNormalizeChapterTitleKey(label);
+    const dedupKey = num !== null ? `num:${num}` : `title:${normTitle || absUrl}`;
+
+    if (!chaptersByKey.has(dedupKey)) {
+      chaptersByKey.set(dedupKey, {
+        url: absUrl,
+        num,
+        normTitle,
+        title: label || (num !== null ? `Глава ${num}` : 'Глава'),
+      });
+    }
+  });
+
+  const chapters = Array.from(chaptersByKey.values()).sort((a, b) => {
+    if (a.num !== null && b.num !== null && a.num !== b.num) return a.num - b.num;
+    return 0;
+  });
+
+  const slugPart = new URL(mangaUrl).pathname.replace(/^\/+|\/+$/g, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  const candidateId = `ym_${slugPart || crypto.createHash('md5').update(mangaUrl).digest('hex').slice(0, 10)}`;
+
+  return {
+    manga: {
+      candidateId,
+      title,
+      normTitle: ymNormalizeMangaTitleKey(title),
+      author,
+      coverRaw: coverUrl,
+      description,
+      tags: tags.length > 0 ? tags : ['Yamiko'],
+      sourceUrl: mangaUrl,
+    },
+    chapters,
+  };
+}
+
+async function ymParseChapterImages(chapterUrl) {
+  const html = await ymFetchHtml(chapterUrl, chapterUrl);
+  const $ = cheerio.load(html);
+
+  const images = [];
+  const seen = new Set();
+
+  const pushImg = (raw) => {
+    const abs = ymToAbsUrl(chapterUrl, raw);
+    if (!abs || seen.has(abs)) return;
+    const lower = abs.toLowerCase();
+    if (
+      lower.includes('avatar') ||
+      lower.includes('logo') ||
+      lower.includes('icon') ||
+      lower.includes('banner') ||
+      lower.includes('emoji') ||
+      lower.endsWith('.svg')
+    ) {
+      return;
+    }
+    seen.add(abs);
+    images.push(abs);
+  };
+
+  $('img').each((_, el) => {
+    const cand =
+      $(el).attr('data-src') ||
+      $(el).attr('data-original') ||
+      $(el).attr('data-lazy-src') ||
+      $(el).attr('src');
+    if (cand && /\.(jpe?g|png|webp)(\?|$)/i.test(cand)) {
+      pushImg(cand);
+    }
+  });
+
+  if (images.length === 0) {
+    const jsonMatches = html.match(/https?:\/\/[^"'\\\s]+\.(?:jpe?g|png|webp)(?:\?[^"'\\\s]*)?/gi) || [];
+    for (const u of jsonMatches) {
+      if (!/cover|poster|avatar|logo|icon/i.test(u)) {
+        pushImg(u);
+      }
+    }
+  }
+
+  return images;
+}
+
+async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
+  const { rows: allMangas } = await pool.query(
+    'SELECT id, title, cover, author, description, tags, chapters_count FROM public.mangas'
+  );
+
+  const byId = new Map();
+  const byNormTitle = new Map();
+
+  for (const row of allMangas) {
+    if (row.id) byId.set(String(row.id), row);
+    const norm = ymNormalizeMangaTitleKey(row.title);
+    if (norm && !byNormTitle.has(norm)) {
+      byNormTitle.set(norm, row);
+    }
+  }
+
+  const existing =
+    byId.get(parsedManga.candidateId) ||
+    (parsedManga.normTitle ? byNormTitle.get(parsedManga.normTitle) : null) ||
+    null;
+
+  if (existing) {
+    summary.skippedDuplicateMangas += 1;
+    return { mangaId: String(existing.id), isDuplicate: true };
+  }
+
+  let coverUrl = '';
+  if (parsedManga.coverRaw) {
+    try {
+      coverUrl = await ymMirrorImage(parsedManga.coverRaw, `${parsedManga.candidateId}_cover`, parsedManga.sourceUrl);
+    } catch (err) {
+      summary.errors.push(`Обложка «${parsedManga.title}»: ${err.message || err}`);
+      coverUrl = parsedManga.coverRaw;
+    }
+  }
+
+  const mangaRow = {
+    id: parsedManga.candidateId,
+    title: parsedManga.title,
+    author: parsedManga.author,
+    cover: coverUrl,
+    description: parsedManga.description,
+    is_hidden: false,
+    tags: parsedManga.tags,
+    chapters_count: chaptersCount,
+  };
+
+  await pool.query(
+    `INSERT INTO public.mangas (id, title, author, cover, description, is_hidden, tags, chapters_count)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+     ON CONFLICT (id) DO NOTHING`,
+    [
+      mangaRow.id,
+      mangaRow.title,
+      mangaRow.author,
+      mangaRow.cover,
+      mangaRow.description,
+      mangaRow.is_hidden,
+      JSON.stringify(mangaRow.tags),
+      mangaRow.chapters_count,
+    ]
+  );
+
+  await syncMangaAndChapterToSupabaseGateway(mangaRow, null);
+  summary.createdMangas.push({ id: mangaRow.id, title: mangaRow.title, cover: coverUrl });
+  return { mangaId: mangaRow.id, isDuplicate: false };
+}
+
+async function ymLoadExistingChapterIndexes(mangaId) {
+  const { rows } = await pool.query(
+    'SELECT chapter_number, title, pages FROM public.chapters WHERE manga_id = $1',
+    [String(mangaId)]
+  );
+
+  const existingNumbers = new Set();
+  const existingNormTitles = new Set();
+  const existingPageSigs = new Set();
+  let maxSeq = 0;
+
+  for (const row of rows) {
+    const seq = Number(row.chapter_number);
+    if (Number.isFinite(seq)) {
+      existingNumbers.add(seq);
+      if (seq > maxSeq) maxSeq = seq;
+    }
+
+    const normTitle = ymNormalizeChapterTitleKey(row.title);
+    if (normTitle) existingNormTitles.add(normTitle);
+
+    const parsedNum = ymParseChapterNumber(row.title);
+    if (parsedNum !== null) existingNumbers.add(parsedNum);
+
+    let pagesArr = row.pages;
+    if (typeof pagesArr === 'string') {
+      try { pagesArr = JSON.parse(pagesArr); } catch { pagesArr = []; }
+    }
+    const sig = ymBuildPagesSignature(pagesArr);
+    if (sig) existingPageSigs.add(sig);
+  }
+
+  return { existingNumbers, existingNormTitles, existingPageSigs, maxSeq };
+}
+
+async function runYamikoImport({
+  urls = [],
+  maxChapters = 10,
+  chapterDelayMs = 1800,
+  pageDelayMs = 450,
+} = {}) {
+  if (isYamikoImportRunning) {
+    return { skipped: true, reason: 'already_running' };
+  }
+
+  const cleanUrls = Array.from(
+    new Set(
+      (Array.isArray(urls) ? urls : [urls])
+        .map((u) => String(u || '').trim())
+        .filter((u) => /^https?:\/\//i.test(u))
+    )
+  );
+
+  if (cleanUrls.length === 0) {
+    throw new Error('Укажите хотя бы один URL страницы манги на yamiko.me (например https://yamiko.me/manga/...)');
+  }
+
+  isYamikoImportRunning = true;
+  yamikoImportLastRunAt = new Date().toISOString();
+
+  const summary = {
+    startedAt: yamikoImportLastRunAt,
+    urls: cleanUrls,
+    createdMangas: [],
+    skippedDuplicateMangas: 0,
+    addedChapters: [],
+    skippedDuplicateChapters: 0,
+    errors: [],
+  };
+
+  const processedMangaIdsInRun = new Set();
+  const limitChapters = Math.max(1, Math.min(100, Number(maxChapters) || 10));
+  const chapDelay = Math.max(500, Math.min(15000, Number(chapterDelayMs) || 1800));
+  const pgDelay = Math.max(150, Math.min(5000, Number(pageDelayMs) || 450));
+
+  try {
+    await ensureVkMangaAndChaptersSchema();
+
+    for (const mangaUrl of cleanUrls) {
+      try {
+        const { manga, chapters } = await ymParseMangaPage(mangaUrl);
+        const { mangaId } = await ymResolveCanonicalManga(manga, chapters.length, summary);
+
+        if (processedMangaIdsInRun.has(mangaId)) {
+          summary.skippedDuplicateMangas += 1;
+          continue;
+        }
+        processedMangaIdsInRun.add(mangaId);
+
+        const idx = await ymLoadExistingChapterIndexes(mangaId);
+        const seenInRunKeys = new Set();
+        let savedForManga = 0;
+
+        for (let i = 0; i < chapters.length; i++) {
+          if (savedForManga >= limitChapters) break;
+          const ch = chapters[i];
+
+          const normTitle = ch.normTitle || ymNormalizeChapterTitleKey(ch.title);
+          const numKey = ch.num !== null && Number.isFinite(ch.num) ? `num:${ch.num}` : null;
+          const titleKey = normTitle ? `title:${normTitle}` : null;
+
+          const dupInRun = (numKey && seenInRunKeys.has(numKey)) || (titleKey && seenInRunKeys.has(titleKey));
+          const dupInDb =
+            (ch.num !== null && idx.existingNumbers.has(Number(ch.num))) ||
+            (normTitle && idx.existingNormTitles.has(normTitle));
+
+          if (dupInRun || dupInDb) {
+            summary.skippedDuplicateChapters += 1;
+            continue;
+          }
+
+          if (numKey) seenInRunKeys.add(numKey);
+          if (titleKey) seenInRunKeys.add(titleKey);
+
+          await ymJitter(chapDelay);
+
+          try {
+            const rawPages = await ymParseChapterImages(ch.url);
+            if (!rawPages.length) {
+              summary.errors.push(`Глава «${ch.title}»: страницы не найдены`);
+              continue;
+            }
+
+            const rawSig = ymBuildPagesSignature(rawPages);
+            if (rawSig && idx.existingPageSigs.has(rawSig)) {
+              summary.skippedDuplicateChapters += 1;
+              continue;
+            }
+
+            const storedPages = [];
+            for (let p = 0; p < rawPages.length; p++) {
+              const pageTag = `${mangaId}_ch${ch.num ?? i + 1}_p${p + 1}`;
+              const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, ch.url);
+              if (savedPageUrl) storedPages.push(savedPageUrl);
+              await ymSleep(pgDelay);
+            }
+
+            if (!storedPages.length) {
+              summary.errors.push(`Глава «${ch.title}»: не удалось сохранить страницы`);
+              continue;
+            }
+
+            const storedSig = ymBuildPagesSignature(storedPages);
+            if (storedSig && idx.existingPageSigs.has(storedSig)) {
+              summary.skippedDuplicateChapters += 1;
+              continue;
+            }
+
+            let chapterSeq;
+            if (ch.num !== null && Number.isFinite(ch.num) && !idx.existingNumbers.has(Number(ch.num))) {
+              chapterSeq = Number(ch.num);
+            } else {
+              idx.maxSeq += 1;
+              while (idx.existingNumbers.has(idx.maxSeq)) {
+                idx.maxSeq += 1;
+              }
+              chapterSeq = idx.maxSeq;
+            }
+
+            await pool.query(
+              `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library)
+               VALUES ($1, $2, $3, $4::jsonb, 'Yamiko')
+               ON CONFLICT (manga_id, chapter_number) DO NOTHING`,
+              [mangaId, chapterSeq, ch.title, JSON.stringify(storedPages)]
+            );
+
+            await syncMangaAndChapterToSupabaseGateway(null, {
+              manga_id: mangaId,
+              chapter_number: chapterSeq,
+              title: ch.title,
+              pages: storedPages,
+              source_library: 'Yamiko',
+            });
+
+            idx.existingNumbers.add(chapterSeq);
+            if (ch.num !== null) idx.existingNumbers.add(Number(ch.num));
+            if (normTitle) idx.existingNormTitles.add(normTitle);
+            if (rawSig) idx.existingPageSigs.add(rawSig);
+            if (storedSig) idx.existingPageSigs.add(storedSig);
+            if (chapterSeq > idx.maxSeq) idx.maxSeq = chapterSeq;
+
+            savedForManga += 1;
+            summary.addedChapters.push({
+              mangaId,
+              mangaTitle: manga.title,
+              chapterTitle: ch.title,
+              pagesCount: storedPages.length,
+            });
+          } catch (chErr) {
+            summary.errors.push(`Глава «${ch.title}»: ${chErr.message || chErr}`);
+          }
+        }
+
+        await pool
+          .query(
+            'UPDATE public.mangas SET chapters_count = (SELECT COUNT(*)::int FROM public.chapters WHERE manga_id = $1) WHERE id = $1',
+            [mangaId]
+          )
+          .catch(() => {});
+      } catch (mErr) {
+        summary.errors.push(`URL ${mangaUrl}: ${mErr.message || mErr}`);
+      }
+    }
+  } catch (err) {
+    summary.error = err.message || String(err);
+    throw err;
+  } finally {
+    summary.finishedAt = new Date().toISOString();
+    yamikoImportLastSummary = summary;
+    isYamikoImportRunning = false;
+  }
+
+  return summary;
+}
+
+app.post('/api/admin/yamiko-import', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const urls = Array.isArray(body.urls)
+      ? body.urls
+      : [body.url || body.mangaUrl || body.manga_url].filter(Boolean);
+
+    const report = await runYamikoImport({
+      urls,
+      maxChapters: body.maxChapters ?? body.max_chapters ?? 10,
+      chapterDelayMs: body.chapterDelayMs ?? body.chapter_delay_ms ?? 1800,
+      pageDelayMs: body.pageDelayMs ?? body.page_delay_ms ?? 450,
+    });
+    return res.json({ success: true, report });
+  } catch (err) {
+    console.error('POST /api/admin/yamiko-import:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка импорта с yamiko.me' });
+  }
+});
+
+app.get('/api/admin/yamiko-import/status', (_req, res) => {
+  return res.json({
+    success: true,
+    running: isYamikoImportRunning,
+    lastRunAt: yamikoImportLastRunAt,
+    lastSummary: yamikoImportLastSummary,
   });
 });
 
