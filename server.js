@@ -3230,7 +3230,7 @@ app.get('/api/admin/vk-import/status', (_req, res) => {
 });
 
 // ============================================================================
-// ЗЕРКАЛИРОВАНИЕ МАНГИ И ГЛАВ ИЗ YAMIKO.ME В БД И TELEGRAM
+// ЗЕРКАЛИРОВАНИЕ МАНГИ И ГЛАВ ИЗ YAMIKO.ME В БД И TELEGRAM (С АВТОПОИСКОМ)
 // ============================================================================
 let isYamikoImportRunning = false;
 let yamikoImportLastRunAt = null;
@@ -3292,6 +3292,28 @@ function ymBuildPagesSignature(pages) {
   return `${arr.length}:${first}:${last}`;
 }
 
+function ymIsSingleMangaUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const p = u.pathname.replace(/\/+$/, '');
+    return /\/manga\/[^/]+$/i.test(p) && !p.includes('/chapter/');
+  } catch {
+    return false;
+  }
+}
+
+function ymCanonicalMangaUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = '';
+    u.search = '';
+    u.pathname = u.pathname.replace(/\/+$/, '');
+    return u.href;
+  } catch {
+    return rawUrl;
+  }
+}
+
 async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
   const res = await fetch(url, {
     headers: {
@@ -3306,6 +3328,67 @@ async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
     throw new Error(`HTTP ${res.status} при запросе ${url}`);
   }
   return res.text();
+}
+
+/**
+ * Автопоиск ссылок на мангу с главной страницы или страницы каталога yamiko.me
+ */
+async function ymDiscoverMangaUrls(startUrl, maxCatalogPages = 1, maxMangas = 20) {
+  const discovered = [];
+  const seenMangaUrls = new Set();
+  const visitedCatalogPages = new Set();
+  const queue = [startUrl];
+
+  while (queue.length > 0 && visitedCatalogPages.size < maxCatalogPages && seenMangaUrls.size < maxMangas) {
+    const currentUrl = queue.shift();
+    if (!currentUrl || visitedCatalogPages.has(currentUrl)) continue;
+    visitedCatalogPages.add(currentUrl);
+
+    if (ymIsSingleMangaUrl(currentUrl)) {
+      const canon = ymCanonicalMangaUrl(currentUrl);
+      if (!seenMangaUrls.has(canon)) {
+        seenMangaUrls.add(canon);
+        discovered.push(canon);
+      }
+      continue;
+    }
+
+    const html = await ymFetchHtml(currentUrl, 'https://yamiko.me/');
+    const $ = cheerio.load(html);
+
+    $('a[href*="/manga/"]').each((_, el) => {
+      if (seenMangaUrls.size >= maxMangas) return;
+      const href = $(el).attr('href');
+      const abs = ymToAbsUrl(currentUrl, href);
+      if (!abs || !ymIsSingleMangaUrl(abs)) return;
+      const canon = ymCanonicalMangaUrl(abs);
+      if (!seenMangaUrls.has(canon)) {
+        seenMangaUrls.add(canon);
+        discovered.push(canon);
+      }
+    });
+
+    if (visitedCatalogPages.size < maxCatalogPages) {
+      $('a[href]').each((_, el) => {
+        const href = String($(el).attr('href') || '').trim();
+        if (!href) return;
+        const abs = ymToAbsUrl(currentUrl, href);
+        if (!abs || visitedCatalogPages.has(abs)) return;
+        try {
+          const parsed = new URL(abs);
+          if (parsed.hostname.includes('yamiko.me') && (parsed.searchParams.has('page') || /\/page\/\d+/i.test(parsed.pathname))) {
+            if (!queue.includes(abs)) queue.push(abs);
+          }
+        } catch {}
+      });
+    }
+
+    if (queue.length > 0 && visitedCatalogPages.size < maxCatalogPages && seenMangaUrls.size < maxMangas) {
+      await ymJitter(1500);
+    }
+  }
+
+  return discovered.slice(0, maxMangas);
 }
 
 async function ymMirrorImage(imageUrl, fileTag, referer = 'https://yamiko.me/') {
@@ -3581,7 +3664,10 @@ async function ymLoadExistingChapterIndexes(mangaId) {
 
 async function runYamikoImport({
   urls = [],
+  maxMangas = 10,
+  maxCatalogPages = 1,
   maxChapters = 10,
+  mangaDelayMs = 2500,
   chapterDelayMs = 1800,
   pageDelayMs = 450,
 } = {}) {
@@ -3589,7 +3675,7 @@ async function runYamikoImport({
     return { skipped: true, reason: 'already_running' };
   }
 
-  const cleanUrls = Array.from(
+  const rawInputUrls = Array.from(
     new Set(
       (Array.isArray(urls) ? urls : [urls])
         .map((u) => String(u || '').trim())
@@ -3597,16 +3683,24 @@ async function runYamikoImport({
     )
   );
 
-  if (cleanUrls.length === 0) {
-    throw new Error('Укажите хотя бы один URL страницы манги на yamiko.me (например https://yamiko.me/manga/...)');
+  if (rawInputUrls.length === 0) {
+    throw new Error('Укажите URL главной страницы, каталога или страницы манги на yamiko.me');
   }
 
   isYamikoImportRunning = true;
   yamikoImportLastRunAt = new Date().toISOString();
 
+  const limitMangas = Math.max(1, Math.min(50, Number(maxMangas) || 10));
+  const limitCatalogPages = Math.max(1, Math.min(10, Number(maxCatalogPages) || 1));
+  const limitChapters = Math.max(1, Math.min(100, Number(maxChapters) || 10));
+  const mDelay = Math.max(500, Math.min(20000, Number(mangaDelayMs) || 2500));
+  const chapDelay = Math.max(500, Math.min(15000, Number(chapterDelayMs) || 1800));
+  const pgDelay = Math.max(150, Math.min(5000, Number(pageDelayMs) || 450));
+
   const summary = {
     startedAt: yamikoImportLastRunAt,
-    urls: cleanUrls,
+    inputUrls: rawInputUrls,
+    discoveredMangaUrls: [],
     createdMangas: [],
     skippedDuplicateMangas: 0,
     addedChapters: [],
@@ -3615,14 +3709,36 @@ async function runYamikoImport({
   };
 
   const processedMangaIdsInRun = new Set();
-  const limitChapters = Math.max(1, Math.min(100, Number(maxChapters) || 10));
-  const chapDelay = Math.max(500, Math.min(15000, Number(chapterDelayMs) || 1800));
-  const pgDelay = Math.max(150, Math.min(5000, Number(pageDelayMs) || 450));
 
   try {
     await ensureVkMangaAndChaptersSchema();
 
-    for (const mangaUrl of cleanUrls) {
+    const targetMangaUrls = [];
+    const seenTargetUrls = new Set();
+
+    for (const srcUrl of rawInputUrls) {
+      if (targetMangaUrls.length >= limitMangas) break;
+      try {
+        const found = await ymDiscoverMangaUrls(srcUrl, limitCatalogPages, limitMangas - targetMangaUrls.length);
+        for (const u of found) {
+          if (!seenTargetUrls.has(u) && targetMangaUrls.length < limitMangas) {
+            seenTargetUrls.add(u);
+            targetMangaUrls.push(u);
+          }
+        }
+      } catch (discErr) {
+        summary.errors.push(`Поиск тайтлов на ${srcUrl}: ${discErr.message || discErr}`);
+      }
+    }
+
+    summary.discoveredMangaUrls = targetMangaUrls;
+
+    for (let mIdx = 0; mIdx < targetMangaUrls.length; mIdx++) {
+      const mangaUrl = targetMangaUrls[mIdx];
+      if (mIdx > 0) {
+        await ymJitter(mDelay);
+      }
+
       try {
         const { manga, chapters } = await ymParseMangaPage(mangaUrl);
         const { mangaId } = await ymResolveCanonicalManga(manga, chapters.length, summary);
@@ -3768,7 +3884,10 @@ app.post('/api/admin/yamiko-import', async (req, res) => {
 
     const report = await runYamikoImport({
       urls,
+      maxMangas: body.maxMangas ?? body.max_mangas ?? 10,
+      maxCatalogPages: body.maxCatalogPages ?? body.max_catalog_pages ?? 1,
       maxChapters: body.maxChapters ?? body.max_chapters ?? 10,
+      mangaDelayMs: body.mangaDelayMs ?? body.manga_delay_ms ?? 2500,
       chapterDelayMs: body.chapterDelayMs ?? body.chapter_delay_ms ?? 1800,
       pageDelayMs: body.pageDelayMs ?? body.page_delay_ms ?? 450,
     });
@@ -3786,19 +3905,4 @@ app.get('/api/admin/yamiko-import/status', (_req, res) => {
     lastRunAt: yamikoImportLastRunAt,
     lastSummary: yamikoImportLastSummary,
   });
-});
-
-// --- JSON 404 для всех неизвестных /api/* маршрутов ---
-app.use('/api', (_req, res) => {
-  res.status(404).json({ error: 'API endpoint not found' });
-});
-
-// --- Глобальный обработчик ошибок в JSON ---
-app.use((err, _req, res, _next) => {
-  console.error('Unhandled error:', err);
-  res.status(500).json({ error: 'Internal server error' });
-});
-
-app.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
 });
