@@ -3323,6 +3323,27 @@ function ymIsSingleMangaUrl(rawUrl) {
   }
 }
 
+function ymIsChapterPageUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const p = u.pathname.replace(/\/+$/, '');
+    return /\/manga\/[^/]+\/chapter\/[^/]+$/i.test(p) || /\/chapter\/[^/]+/i.test(p);
+  } catch {
+    return false;
+  }
+}
+
+function ymDeriveMangaUrlFromChapterUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const m = u.pathname.match(/^(\/manga\/[^/]+)\/chapter\//i);
+    if (m && m[1]) {
+      return `${u.origin}${m[1]}`;
+    }
+  } catch {}
+  return '';
+}
+
 function ymCanonicalMangaUrl(rawUrl) {
   try {
     const u = new URL(rawUrl);
@@ -3589,24 +3610,120 @@ async function ymParseMangaPage(mangaUrl) {
   };
 }
 
+function ymExtractNaturalPageOrderKey(urlStr) {
+  const cleanNoQ = ymStripQuery(urlStr);
+  const matches = [];
+  const re = /(?:^|[\/_\-.])(?:page|pg|p|img|frame)?[_-]?0*(\d{1,4})(?=\.(?:jpe?g|png|webp|gif)(?:$|[?#])|$)/gi;
+  let m;
+  while ((m = re.exec(cleanNoQ)) !== null) {
+    const val = parseInt(m[1], 10);
+    if (Number.isFinite(val)) {
+      matches.push({ num: val, index: m.index });
+    }
+  }
+  return matches;
+}
+
+function ymSortChapterPageUrls(rawUrls) {
+  if (!Array.isArray(rawUrls) || rawUrls.length <= 1) {
+    return Array.isArray(rawUrls) ? [...rawUrls] : [];
+  }
+
+  const enriched = rawUrls.map((u, idx) => {
+    const nums = ymExtractNaturalPageOrderKey(u);
+    const lastNum = nums.length > 0 ? nums[nums.length - 1].num : null;
+    const prefixKey = ymStripQuery(u).replace(/0*\d{1,4}(?=\.(?:jpe?g|png|webp|gif)(?:$|[?#]))/i, '#');
+    return { url: u, idx, lastNum, prefixKey };
+  });
+
+  const freq = new Map();
+  for (const item of enriched) {
+    if (item.lastNum !== null) {
+      freq.set(item.prefixKey, (freq.get(item.prefixKey) || 0) + 1);
+    }
+  }
+
+  let dominantPrefix = '';
+  let maxFreq = 0;
+  for (const [k, c] of freq.entries()) {
+    if (c > maxFreq) {
+      maxFreq = c;
+      dominantPrefix = k;
+    }
+  }
+
+  if (maxFreq >= 2 && dominantPrefix) {
+    enriched.sort((a, b) => {
+      const aDom = a.prefixKey === dominantPrefix && a.lastNum !== null;
+      const bDom = b.prefixKey === dominantPrefix && b.lastNum !== null;
+      if (aDom && bDom && a.lastNum !== b.lastNum) {
+        return a.lastNum - b.lastNum;
+      }
+      return a.idx - b.idx;
+    });
+  }
+
+  return enriched.map((item) => item.url);
+}
+
+function ymCollectUrlsFromAnyValue(val, baseUrl, outSet) {
+  if (!val) return;
+  if (typeof val === 'string') {
+    const trimmed = val
+      .replace(/&#x2F;/gi, '/')
+      .replace(/&amp;/g, '&')
+      .replace(/\\u002F/gi, '/')
+      .replace(/\u002F/gi, '/')
+      .replace(/\\\//g, '/')
+      .replace(/\\//g, '/')
+      .trim();
+    if (!trimmed) return;
+    if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        ymCollectUrlsFromAnyValue(parsed, baseUrl, outSet);
+        return;
+      } catch {}
+    }
+    const foundUrls = trimmed.match(/https?:\/\/[^"'\s<>\\]+\.(?:jpe?g|png|webp)(?:\?[^"'\s<>\\]*)?|\/[^"'\s<>\\]+\.(?:jpe?g|png|webp)(?:\?[^"'\s<>\\]*)?/gi);
+    if (foundUrls) {
+      for (const fu of foundUrls) {
+        const abs = ymToAbsUrl(baseUrl, fu);
+        if (abs) outSet.add(abs);
+      }
+    } else if (/\.(jpe?g|png|webp)(\?|$)/i.test(trimmed)) {
+      const abs = ymToAbsUrl(baseUrl, trimmed);
+      if (abs) outSet.add(abs);
+    }
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      ymCollectUrlsFromAnyValue(item, baseUrl, outSet);
+    }
+    return;
+  }
+  if (typeof val === 'object') {
+    for (const k of Object.keys(val)) {
+      ymCollectUrlsFromAnyValue(val[k], baseUrl, outSet);
+    }
+  }
+}
+
 async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
   const html = await ymFetchHtml(chapterUrl, chapterUrl);
   const $ = cheerio.load(html);
 
   const coverNoQuery = excludeCoverUrl ? ymStripQuery(excludeCoverUrl).toLowerCase() : '';
-  const images = [];
-  const seen = new Set();
+  const candidateSet = new Set();
 
-  const pushImg = (raw) => {
-    const abs = ymToAbsUrl(chapterUrl, raw);
-    if (!abs || seen.has(abs)) return;
+  const shouldSkipUrl = (abs) => {
+    if (!abs) return true;
     const lower = abs.toLowerCase();
     const noQ = ymStripQuery(abs).toLowerCase();
-
     if (coverNoQuery && (lower === excludeCoverUrl.toLowerCase() || noQ === coverNoQuery)) {
-      return;
+      return true;
     }
-
     if (
       lower.includes('avatar') ||
       lower.includes('logo') ||
@@ -3619,46 +3736,62 @@ async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
       lower.includes('preview') ||
       lower.endsWith('.svg')
     ) {
-      return;
+      return true;
     }
-
-    seen.add(abs);
-    images.push(abs);
+    return false;
   };
 
   $('img').each((_, el) => {
     const cls = String($(el).attr('class') || '').toLowerCase();
     const alt = String($(el).attr('alt') || '').toLowerCase();
-    if (/cover|poster|avatar|logo|icon|thumb/.test(`${cls} ${alt}`)) {
+    if (/cover|poster|avatar|logo|icon|thumb|emoji/.test(`${cls} ${alt}`)) {
       return;
     }
-    const cand =
-      $(el).attr('data-src') ||
-      $(el).attr('data-original') ||
-      $(el).attr('data-lazy-src') ||
-      $(el).attr('src');
-    if (cand && /\.(jpe?g|png|webp)(\?|$)/i.test(cand)) {
-      pushImg(cand);
+
+    const attribs = el && el.attribs ? el.attribs : {};
+    for (const [attrName, attrVal] of Object.entries(attribs)) {
+      if (!attrVal) continue;
+      if (
+        attrName === 'src' ||
+        attrName === 'srcset' ||
+        attrName.startsWith('data-')
+      ) {
+        ymCollectUrlsFromAnyValue(attrVal, chapterUrl, candidateSet);
+      }
     }
   });
 
-  if (images.length === 0) {
-    const jsonMatches = html.match(/https?:\/\/[^"'\\\s]+\.(?:jpe?g|png|webp)(?:\?[^"'\\\s]*)?/gi) || [];
-    for (const u of jsonMatches) {
-      if (!/cover|poster|avatar|logo|icon|thumb|preview/i.test(u)) {
-        pushImg(u);
+  $('[data-pages], [data-images], [data-chapter-pages], [data-src], [data-url]').each((_, el) => {
+    const attribs = el && el.attribs ? el.attribs : {};
+    for (const [attrName, attrVal] of Object.entries(attribs)) {
+      if (!attrVal) continue;
+      if (attrName.startsWith('data-') || attrName === 'href') {
+        ymCollectUrlsFromAnyValue(attrVal, chapterUrl, candidateSet);
       }
+    }
+  });
+
+  $('picture source').each((_, el) => {
+    ymCollectUrlsFromAnyValue($(el).attr('srcset') || $(el).attr('data-srcset') || '', chapterUrl, candidateSet);
+  });
+
+  const decodedHtml = html
+    .replace(/&#x2F;/gi, '/')
+    .replace(/\\u002F/gi, '/')
+    .replace(/\u002F/gi, '/')
+    .replace(/\\\//g, '/')
+    .replace(/\\//g, '/');
+
+  ymCollectUrlsFromAnyValue(decodedHtml, chapterUrl, candidateSet);
+
+  const images = [];
+  for (const abs of candidateSet) {
+    if (!shouldSkipUrl(abs) && !images.includes(abs)) {
+      images.push(abs);
     }
   }
 
-  return images;
-}
-
-function ymIsBrokenOrExternalCover(coverVal) {
-  const s = String(coverVal || '').trim();
-  if (!s) return true;
-  if (s.startsWith('/api/proxy-image') || s.startsWith('/uploads/')) return false;
-  return /^https?:\/\//i.test(s);
+  return ymSortChapterPageUrls(images);
 }
 
 async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
@@ -3773,6 +3906,7 @@ async function ymLoadExistingChapterIndexes(mangaId) {
   const existingNumbers = new Set();
   const existingNormTitles = new Set();
   const existingPageSigs = new Set();
+  const existingChapterPagesMap = new Map();
   let maxSeq = 0;
 
   for (const row of rows) {
@@ -3792,11 +3926,31 @@ async function ymLoadExistingChapterIndexes(mangaId) {
     if (typeof pagesArr === 'string') {
       try { pagesArr = JSON.parse(pagesArr); } catch { pagesArr = []; }
     }
-    const sig = ymBuildPagesSignature(pagesArr);
+    const cleanPages = Array.isArray(pagesArr) ? pagesArr.filter(Boolean) : [];
+    const sig = ymBuildPagesSignature(cleanPages);
     if (sig) existingPageSigs.add(sig);
+
+    const chapInfo = {
+      chapterNumber: seq,
+      title: row.title || '',
+      pages: cleanPages,
+      pagesCount: cleanPages.length,
+    };
+    if (Number.isFinite(seq)) {
+      existingChapterPagesMap.set(`num:${seq}`, chapInfo);
+    }
+    if (normTitle) {
+      existingChapterPagesMap.set(`title:${normTitle}`, chapInfo);
+    }
   }
 
-  return { existingNumbers, existingNormTitles, existingPageSigs, maxSeq };
+  return {
+    existingNumbers,
+    existingNormTitles,
+    existingPageSigs,
+    existingChapterPagesMap,
+    maxSeq,
+  };
 }
 
 async function ymSaveAndSyncChapter(mangaId, mangaTitle, chapterSeq, chapterTitle, storedPages) {
@@ -3895,8 +4049,24 @@ async function runYamikoImport({
     const targetMangaUrls = [];
     const seenTargetUrls = new Set();
 
+    const forcedChapterByMangaUrl = new Map();
     for (const srcUrl of rawInputUrls) {
       if (targetMangaUrls.length >= limitMangas) break;
+      if (ymIsChapterPageUrl(srcUrl)) {
+        const parentMangaUrl = ymDeriveMangaUrlFromChapterUrl(srcUrl);
+        if (parentMangaUrl) {
+          const canonParent = ymCanonicalMangaUrl(parentMangaUrl);
+          if (!forcedChapterByMangaUrl.has(canonParent)) {
+            forcedChapterByMangaUrl.set(canonParent, []);
+          }
+          forcedChapterByMangaUrl.get(canonParent).push(srcUrl);
+          if (!seenTargetUrls.has(canonParent) && targetMangaUrls.length < limitMangas) {
+            seenTargetUrls.add(canonParent);
+            targetMangaUrls.push(canonParent);
+          }
+          continue;
+        }
+      }
       try {
         const found = await ymDiscoverMangaUrls(srcUrl, limitCatalogPages, limitMangas - targetMangaUrls.length);
         for (const u of found) {
@@ -3919,7 +4089,20 @@ async function runYamikoImport({
       }
 
       try {
-        const { manga, chapters } = await ymParseMangaPage(mangaUrl);
+        const { manga, chapters: parsedChapters } = await ymParseMangaPage(mangaUrl);
+        const chapters = [...parsedChapters];
+        const explicitChapUrls = forcedChapterByMangaUrl.get(ymCanonicalMangaUrl(mangaUrl)) || [];
+        for (const exUrl of explicitChapUrls) {
+          if (!chapters.some((c) => ymStripQuery(c.url) === ymStripQuery(exUrl))) {
+            const num = ymParseChapterNumber(exUrl);
+            chapters.unshift({
+              url: exUrl,
+              num,
+              normTitle: num !== null ? `глава ${num}` : ymNormalizeChapterTitleKey(exUrl),
+              title: num !== null ? `Глава ${num}` : 'Глава',
+            });
+          }
+        }
         const { mangaId, mangaRow } = await ymResolveCanonicalManga(manga, chapters.length, summary);
 
         if (processedMangaIdsInRun.has(mangaId)) {
@@ -3932,94 +4115,141 @@ async function runYamikoImport({
         const seenInRunKeys = new Set();
         let savedForManga = 0;
 
-        for (let i = 0; i < chapters.length; i++) {
-          if (savedForManga >= limitChapters) break;
-          const ch = chapters[i];
+        // Проверяем страницы внутри глав текущей манги:
+        // если в главе не хватает страниц или она ещё не загружена, докачиваем недостающие страницы
+        // и переходим дальше только когда в текущей главе/манге не останется нескачанных страниц
+        const attemptedChapterUrls = new Set();
+        let passNum = 0;
+        const maxPasses = Math.max(2, chapters.length + 2);
 
-          const normTitle = ch.normTitle || ymNormalizeChapterTitleKey(ch.title);
-          const numKey = ch.num !== null && Number.isFinite(ch.num) ? `num:${ch.num}` : null;
-          const titleKey = normTitle ? `title:${normTitle}` : null;
+        while (savedForManga < limitChapters && passNum < maxPasses) {
+          passNum += 1;
+          let progressedInPass = false;
 
-          const dupInRun = (numKey && seenInRunKeys.has(numKey)) || (titleKey && seenInRunKeys.has(titleKey));
-          const dupInDb =
-            (ch.num !== null && idx.existingNumbers.has(Number(ch.num))) ||
-            (normTitle && idx.existingNormTitles.has(normTitle));
+          for (let i = 0; i < chapters.length; i++) {
+            if (savedForManga >= limitChapters) break;
+            const ch = chapters[i];
+            if (!ch || !ch.url || attemptedChapterUrls.has(ch.url)) continue;
 
-          if (dupInRun || dupInDb) {
-            summary.skippedDuplicateChapters += 1;
-            continue;
+            const normTitle = ch.normTitle || ymNormalizeChapterTitleKey(ch.title);
+            const numKey = ch.num !== null && Number.isFinite(ch.num) ? `num:${ch.num}` : null;
+            const titleKey = normTitle ? `title:${normTitle}` : null;
+
+            const dupInRun = (numKey && seenInRunKeys.has(numKey)) || (titleKey && seenInRunKeys.has(titleKey));
+            if (dupInRun) {
+              attemptedChapterUrls.add(ch.url);
+              summary.skippedDuplicateChapters += 1;
+              continue;
+            }
+
+            attemptedChapterUrls.add(ch.url);
+            if (numKey) seenInRunKeys.add(numKey);
+            if (titleKey) seenInRunKeys.add(titleKey);
+
+            await ymJitter(chapDelay);
+
+            try {
+              const rawPages = await ymParseChapterImages(ch.url, manga.coverRaw);
+              if (!rawPages.length) {
+                summary.errors.push(`Глава «${ch.title}»: страницы не найдены`);
+                continue;
+              }
+
+              const existingChap =
+                (numKey && idx.existingChapterPagesMap.get(numKey)) ||
+                (titleKey && idx.existingChapterPagesMap.get(titleKey)) ||
+                null;
+
+              // Проверяем страницы внутри главы: если глава уже есть в БД и её страниц не меньше, чем в источнике,
+              // пропускаем её; если страниц меньше или нет — добираем все страницы этой главы
+              if (existingChap && existingChap.pagesCount >= rawPages.length && existingChap.pagesCount > 0) {
+                summary.skippedDuplicateChapters += 1;
+                continue;
+              }
+
+              const storedPages = existingChap && Array.isArray(existingChap.pages)
+                ? [...existingChap.pages]
+                : [];
+
+              for (let p = storedPages.length; p < rawPages.length; p++) {
+                const pageTag = `${mangaId}_ch${ch.num ?? i + 1}_p${p + 1}`;
+                const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, ch.url, {
+                  asDocument: true,
+                  forceJpgFile: true,
+                });
+                if (!savedPageUrl) {
+                  throw new Error(`Не удалось зеркалировать страницу ${p + 1} из ${rawPages.length}`);
+                }
+                storedPages.push(savedPageUrl);
+                await ymSleep(pgDelay);
+              }
+
+              if (!storedPages.length) {
+                summary.errors.push(`Глава «${ch.title}»: не удалось сохранить страницы`);
+                continue;
+              }
+
+              let chapterSeq;
+              if (existingChap && Number.isFinite(Number(existingChap.chapterNumber))) {
+                chapterSeq = Number(existingChap.chapterNumber);
+              } else if (ch.num !== null && Number.isFinite(ch.num) && !idx.existingNumbers.has(Number(ch.num))) {
+                chapterSeq = Number(ch.num);
+              } else {
+                idx.maxSeq += 1;
+                while (idx.existingNumbers.has(idx.maxSeq)) {
+                  idx.maxSeq += 1;
+                }
+                chapterSeq = idx.maxSeq;
+              }
+
+              await ymSaveAndSyncChapter(mangaId, mangaRow.title, chapterSeq, ch.title, storedPages);
+
+              const updatedChapInfo = {
+                chapterNumber: chapterSeq,
+                title: ch.title,
+                pages: storedPages,
+                pagesCount: storedPages.length,
+              };
+              idx.existingNumbers.add(chapterSeq);
+              if (ch.num !== null) idx.existingNumbers.add(Number(ch.num));
+              if (normTitle) idx.existingNormTitles.add(normTitle);
+              if (numKey) idx.existingChapterPagesMap.set(numKey, updatedChapInfo);
+              if (titleKey) idx.existingChapterPagesMap.set(titleKey, updatedChapInfo);
+              if (chapterSeq > idx.maxSeq) idx.maxSeq = chapterSeq;
+
+              savedForManga += 1;
+              progressedInPass = true;
+              const addedInfo = {
+                mangaId,
+                mangaTitle: mangaRow.title,
+                chapterNumber: chapterSeq,
+                chapterTitle: ch.title,
+                pagesCount: storedPages.length,
+              };
+              summary.addedChapters.push(addedInfo);
+              summary.syncedChapters.push(addedInfo);
+            } catch (chErr) {
+              summary.errors.push(`Глава «${ch.title}»: ${chErr.message || chErr}`);
+            }
           }
 
-          if (numKey) seenInRunKeys.add(numKey);
-          if (titleKey) seenInRunKeys.add(titleKey);
+          const hasUnfinishedPagesInCurrentManga = chapters.some((c) => {
+            if (!c || !c.url || attemptedChapterUrls.has(c.url)) return false;
+            const cNorm = c.normTitle || ymNormalizeChapterTitleKey(c.title);
+            const cNumKey = c.num !== null && Number.isFinite(c.num) ? `num:${c.num}` : null;
+            const cTitleKey = cNorm ? `title:${cNorm}` : null;
+            const foundExisting =
+              (cNumKey && idx.existingChapterPagesMap.get(cNumKey)) ||
+              (cTitleKey && idx.existingChapterPagesMap.get(cTitleKey)) ||
+              null;
+            return !foundExisting || foundExisting.pagesCount === 0;
+          });
 
-          await ymJitter(chapDelay);
-
-          try {
-            const rawPages = await ymParseChapterImages(ch.url, manga.coverRaw);
-            if (!rawPages.length) {
-              summary.errors.push(`Глава «${ch.title}»: страницы не найдены`);
-              continue;
-            }
-
-            const rawSig = ymBuildPagesSignature(rawPages);
-            if (rawSig && idx.existingPageSigs.has(rawSig)) {
-              summary.skippedDuplicateChapters += 1;
-              continue;
-            }
-
-            const storedPages = [];
-            for (let p = 0; p < rawPages.length; p++) {
-              const pageTag = `${mangaId}_ch${ch.num ?? i + 1}_p${p + 1}`;
-              // Отправляем страницы глав в Telegram именно как файл (asDocument: true) для сохранения качества
-              const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, ch.url, { asDocument: true, forceJpgFile: true });
-              if (savedPageUrl) storedPages.push(savedPageUrl);
-              await ymSleep(pgDelay);
-            }
-
-            if (!storedPages.length) {
-              summary.errors.push(`Глава «${ch.title}»: не удалось сохранить страницы`);
-              continue;
-            }
-
-            const storedSig = ymBuildPagesSignature(storedPages);
-            if (storedSig && idx.existingPageSigs.has(storedSig)) {
-              summary.skippedDuplicateChapters += 1;
-              continue;
-            }
-
-            let chapterSeq;
-            if (ch.num !== null && Number.isFinite(ch.num) && !idx.existingNumbers.has(Number(ch.num))) {
-              chapterSeq = Number(ch.num);
-            } else {
-              idx.maxSeq += 1;
-              while (idx.existingNumbers.has(idx.maxSeq)) {
-                idx.maxSeq += 1;
-              }
-              chapterSeq = idx.maxSeq;
-            }
-
-            await ymSaveAndSyncChapter(mangaId, mangaRow.title, chapterSeq, ch.title, storedPages);
-
-            idx.existingNumbers.add(chapterSeq);
-            if (ch.num !== null) idx.existingNumbers.add(Number(ch.num));
-            if (normTitle) idx.existingNormTitles.add(normTitle);
-            if (rawSig) idx.existingPageSigs.add(rawSig);
-            if (storedSig) idx.existingPageSigs.add(storedSig);
-            if (chapterSeq > idx.maxSeq) idx.maxSeq = chapterSeq;
-
-            savedForManga += 1;
-            const addedInfo = {
-              mangaId,
-              mangaTitle: mangaRow.title,
-              chapterNumber: chapterSeq,
-              chapterTitle: ch.title,
-              pagesCount: storedPages.length,
-            };
-            summary.addedChapters.push(addedInfo);
-            summary.syncedChapters.push(addedInfo);
-          } catch (chErr) {
-            summary.errors.push(`Глава «${ch.title}»: ${chErr.message || chErr}`);
+          if (!hasUnfinishedPagesInCurrentManga && !progressedInPass) {
+            break;
+          }
+          if (!hasUnfinishedPagesInCurrentManga) {
+            break;
           }
         }
       } catch (mErr) {
@@ -4081,12 +4311,13 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: 'Internal server error' });
 });
 
-// --- Автозапуск импорта yamiko.me при старте сервера (если включён YAMIKO_AUTO_IMPORT=true) ---
-if (String(process.env.YAMIKO_AUTO_IMPORT || '').trim().toLowerCase() === 'true') {
+// --- Автозапуск импорта yamiko.me при старте сервера ---
+const yamikoAutoImportFlag = String(process.env.YAMIKO_AUTO_IMPORT ?? 'true').trim().toLowerCase();
+if (yamikoAutoImportFlag !== 'false' && yamikoAutoImportFlag !== '0') {
   const autoStartUrl = String(process.env.YAMIKO_START_URL || 'https://yamiko.me').trim();
-  const autoMaxMangas = Number(process.env.YAMIKO_MAX_MANGAS || 3);
-  const autoMaxChapters = Number(process.env.YAMIKO_MAX_CHAPTERS || 2);
-  const autoMaxCatalogPages = Number(process.env.YAMIKO_MAX_CATALOG_PAGES || 1);
+  const autoMaxMangas = Math.max(1, Math.min(25, Number(process.env.YAMIKO_MAX_MANGAS || 3) || 3));
+  const autoMaxChapters = Math.max(1, Math.min(50, Number(process.env.YAMIKO_MAX_CHAPTERS || 3) || 3));
+  const autoMaxCatalogPages = Math.max(1, Math.min(5, Number(process.env.YAMIKO_MAX_CATALOG_PAGES || 1) || 1));
   setTimeout(() => {
     runYamikoImport({
       urls: [autoStartUrl],
@@ -4096,7 +4327,7 @@ if (String(process.env.YAMIKO_AUTO_IMPORT || '').trim().toLowerCase() === 'true'
     }).catch((err) => {
       console.error('[Yamiko Auto-Import on start]:', err && err.message ? err.message : err);
     });
-  }, 4000);
+  }, 3500);
 }
 
 app.listen(PORT, () => {
