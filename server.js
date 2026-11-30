@@ -3287,12 +3287,19 @@ function ymNormalizeChapterTitleKey(str) {
 }
 
 function ymParseChapterNumber(text) {
-  const m = String(text || '').match(/(?:глав[аые]?|гл\.?|ch(?:apter)?)\s*[#№:.-]?\s*(\d+(?:[.,]\d+)?)/i);
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  const m = raw.match(/(?:глав[аые]?|гл\.?|ch(?:apter)?)\s*[#№:.-]?\s*(\d+(?:[.,]\d+)?)/i);
   if (m) {
     const val = parseFloat(m[1].replace(',', '.'));
     return Number.isFinite(val) ? val : null;
   }
-  const fallback = String(text || '').match(/(?:^|\s|#|№)(\d+(?:[.,]\d+)?)(?:\s|$|:|-)/);
+  const rev = raw.match(/(?:^|[\s,–—|•:-])(\d+(?:[.,]\d+)?)\s*(?:глав[аые]?|гл\.?|ch(?:apter)?)(?:$|[\s,–—|•:-])/i);
+  if (rev) {
+    const val = parseFloat(rev[1].replace(',', '.'));
+    return Number.isFinite(val) ? val : null;
+  }
+  const fallback = raw.match(/(?:^|[\s#№/:-])(\d+(?:[.,]\d+)?)(?:$|[\s,–—|•:/-])/);
   if (fallback) {
     const val = parseFloat(fallback[1].replace(',', '.'));
     return Number.isFinite(val) ? val : null;
@@ -3587,10 +3594,15 @@ async function ymParseMangaPage(mangaUrl) {
     }
   });
 
-  const chapters = Array.from(chaptersByKey.values()).sort((a, b) => {
-    if (a.num !== null && b.num !== null && a.num !== b.num) return a.num - b.num;
-    return 0;
-  });
+  const chapters = Array.from(chaptersByKey.values())
+    .map((ch, rawIdx) => ({ ...ch, _rawIdx: rawIdx }))
+    .sort((a, b) => {
+      if (a.num !== null && b.num !== null && a.num !== b.num) return a.num - b.num;
+      if (a.num !== null && b.num === null) return -1;
+      if (a.num === null && b.num !== null) return 1;
+      return a._rawIdx - b._rawIdx;
+    })
+    .map(({ _rawIdx, ...rest }) => rest);
 
   const slugPart = new URL(mangaUrl).pathname.replace(/^\/+|\/+$/g, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
   const candidateId = `ym_${slugPart || crypto.createHash('md5').update(mangaUrl).digest('hex').slice(0, 10)}`;
@@ -3720,6 +3732,42 @@ function ymCollectUrlsFromAnyValue(val, baseUrl, outSet) {
     for (const k of Object.keys(val)) {
       ymCollectUrlsFromAnyValue(val[k], baseUrl, outSet);
     }
+  }
+}
+
+async function ymExtractChapterMetaFromHtml(chapterUrl, fallbackTitle = '', fallbackNum = null) {
+  try {
+    const html = await ymFetchHtml(chapterUrl, chapterUrl);
+    const $ = cheerio.load(html);
+    const h1Text = $('h1').first().text().trim().replace(/\s+/g, ' ');
+    const ogTitle = ($('meta[property="og:title"]').attr('content') || '').trim().replace(/\s+/g, ' ');
+    const docTitle = $('title').first().text().trim().replace(/\s+/g, ' ');
+    const crumbText = $('[class*="breadcrumb"], nav').text().replace(/\s+/g, ' ').trim();
+
+    const parsedNum =
+      ymParseChapterNumber(h1Text) ??
+      ymParseChapterNumber(ogTitle) ??
+      ymParseChapterNumber(docTitle) ??
+      ymParseChapterNumber(crumbText) ??
+      (fallbackNum !== null && Number.isFinite(Number(fallbackNum)) ? Number(fallbackNum) : null);
+
+    const bestTitle =
+      (h1Text && !/^глава$/i.test(h1Text) ? h1Text : '') ||
+      (ogTitle && !/^глава$/i.test(ogTitle) ? ogTitle : '') ||
+      (fallbackTitle && !/^глава$/i.test(fallbackTitle) ? fallbackTitle : '') ||
+      (parsedNum !== null ? `Глава ${parsedNum}` : 'Глава');
+
+    return {
+      html,
+      num: parsedNum,
+      title: bestTitle,
+    };
+  } catch {
+    return {
+      html: null,
+      num: fallbackNum !== null && Number.isFinite(Number(fallbackNum)) ? Number(fallbackNum) : null,
+      title: fallbackTitle || (fallbackNum !== null ? `Глава ${fallbackNum}` : 'Глава'),
+    };
   }
 }
 
@@ -4099,12 +4147,17 @@ async function runYamikoImport({
 
       try {
         const { manga, chapters: parsedChapters } = await ymParseMangaPage(mangaUrl);
-        const chapters = [...parsedChapters];
+        const combinedMap = new Map();
+        for (const c of parsedChapters) {
+          const k = c.num !== null && Number.isFinite(c.num) ? `num:${c.num}` : ymStripQuery(c.url);
+          if (!combinedMap.has(k)) combinedMap.set(k, c);
+        }
         const explicitChapUrls = forcedChapterByMangaUrl.get(ymCanonicalMangaUrl(mangaUrl)) || [];
         for (const exUrl of explicitChapUrls) {
-          if (!chapters.some((c) => ymStripQuery(c.url) === ymStripQuery(exUrl))) {
-            const num = ymParseChapterNumber(exUrl);
-            chapters.unshift({
+          const num = ymParseChapterNumber(exUrl);
+          const k = num !== null && Number.isFinite(num) ? `num:${num}` : ymStripQuery(exUrl);
+          if (!combinedMap.has(k)) {
+            combinedMap.set(k, {
               url: exUrl,
               num,
               normTitle: num !== null ? `глава ${num}` : ymNormalizeChapterTitleKey(exUrl),
@@ -4112,6 +4165,15 @@ async function runYamikoImport({
             });
           }
         }
+        const chapters = Array.from(combinedMap.values())
+          .map((c, idx) => ({ ...c, _idx: idx }))
+          .sort((a, b) => {
+            if (a.num !== null && b.num !== null && a.num !== b.num) return a.num - b.num;
+            if (a.num !== null && b.num === null) return -1;
+            if (a.num === null && b.num !== null) return 1;
+            return a._idx - b._idx;
+          })
+          .map(({ _idx, ...rest }) => rest);
         const { mangaId, mangaRow } = await ymResolveCanonicalManga(manga, chapters.length, summary);
 
         if (processedMangaIdsInRun.has(mangaId)) {
@@ -4158,15 +4220,24 @@ async function runYamikoImport({
             await ymJitter(chapDelay);
 
             try {
+              const detectedMeta = await ymExtractChapterMetaFromHtml(ch.url, ch.title, ch.num);
+              const resolvedNum = detectedMeta.num !== null && Number.isFinite(Number(detectedMeta.num))
+                ? Number(detectedMeta.num)
+                : (ch.num !== null && Number.isFinite(Number(ch.num)) ? Number(ch.num) : null);
+              const resolvedTitle = detectedMeta.title || ch.title || (resolvedNum !== null ? `Глава ${resolvedNum}` : 'Глава');
+              const resolvedNumKey = resolvedNum !== null ? `num:${resolvedNum}` : numKey;
+              const resolvedNormTitle = ymNormalizeChapterTitleKey(resolvedTitle) || normTitle;
+              const resolvedTitleKey = resolvedNormTitle ? `title:${resolvedNormTitle}` : titleKey;
+
               const rawPages = await ymParseChapterImages(ch.url, manga.coverRaw);
               if (!rawPages.length) {
-                summary.errors.push(`Глава «${ch.title}»: страницы не найдены`);
+                summary.errors.push(`Глава «${resolvedTitle}»: страницы не найдены`);
                 continue;
               }
 
               const existingChap =
-                (numKey && idx.existingChapterPagesMap.get(numKey)) ||
-                (titleKey && idx.existingChapterPagesMap.get(titleKey)) ||
+                (resolvedNumKey && idx.existingChapterPagesMap.get(resolvedNumKey)) ||
+                (resolvedTitleKey && idx.existingChapterPagesMap.get(resolvedTitleKey)) ||
                 null;
 
               // Проверяем страницы внутри главы: если глава уже есть в БД и её страниц не меньше, чем в источнике,
@@ -4181,7 +4252,7 @@ async function runYamikoImport({
                 : [];
 
               for (let p = storedPages.length; p < rawPages.length; p++) {
-                const pageTag = `${mangaId}_ch${ch.num ?? i + 1}_p${p + 1}`;
+                const pageTag = `${mangaId}_ch${resolvedNum ?? i + 1}_p${p + 1}`;
                 const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, ch.url, {
                   asDocument: true,
                   forceJpgFile: true,
@@ -4194,15 +4265,15 @@ async function runYamikoImport({
               }
 
               if (!storedPages.length) {
-                summary.errors.push(`Глава «${ch.title}»: не удалось сохранить страницы`);
+                summary.errors.push(`Глава «${resolvedTitle}»: не удалось сохранить страницы`);
                 continue;
               }
 
               let chapterSeq;
-              if (existingChap && Number.isFinite(Number(existingChap.chapterNumber))) {
+              if (resolvedNum !== null && Number.isFinite(resolvedNum)) {
+                chapterSeq = resolvedNum;
+              } else if (existingChap && Number.isFinite(Number(existingChap.chapterNumber))) {
                 chapterSeq = Number(existingChap.chapterNumber);
-              } else if (ch.num !== null && Number.isFinite(ch.num) && !idx.existingNumbers.has(Number(ch.num))) {
-                chapterSeq = Number(ch.num);
               } else {
                 idx.maxSeq += 1;
                 while (idx.existingNumbers.has(idx.maxSeq)) {
@@ -4211,7 +4282,7 @@ async function runYamikoImport({
                 chapterSeq = idx.maxSeq;
               }
 
-              await ymSaveAndSyncChapter(mangaId, mangaRow.title, chapterSeq, ch.title, storedPages);
+              await ymSaveAndSyncChapter(mangaId, mangaRow.title, chapterSeq, resolvedTitle, storedPages);
 
               const updatedChapInfo = {
                 chapterNumber: chapterSeq,
@@ -4221,9 +4292,9 @@ async function runYamikoImport({
               };
               idx.existingNumbers.add(chapterSeq);
               if (ch.num !== null) idx.existingNumbers.add(Number(ch.num));
-              if (normTitle) idx.existingNormTitles.add(normTitle);
-              if (numKey) idx.existingChapterPagesMap.set(numKey, updatedChapInfo);
-              if (titleKey) idx.existingChapterPagesMap.set(titleKey, updatedChapInfo);
+              if (resolvedNormTitle) idx.existingNormTitles.add(resolvedNormTitle);
+              if (resolvedNumKey) idx.existingChapterPagesMap.set(resolvedNumKey, updatedChapInfo);
+              if (resolvedTitleKey) idx.existingChapterPagesMap.set(resolvedTitleKey, updatedChapInfo);
               if (chapterSeq > idx.maxSeq) idx.maxSeq = chapterSeq;
 
               savedForManga += 1;
@@ -4232,7 +4303,7 @@ async function runYamikoImport({
                 mangaId,
                 mangaTitle: mangaRow.title,
                 chapterNumber: chapterSeq,
-                chapterTitle: ch.title,
+                chapterTitle: resolvedTitle,
                 pagesCount: storedPages.length,
               };
               summary.addedChapters.push(addedInfo);
