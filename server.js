@@ -3968,3 +3968,18 @@ app.get('/api/admin/yamiko-import/status', (_req, res) => {
     lastSummary: yamikoImportLastSummary,
   });
 });
+
+// --- JSON 404 для всех неизвестных /api/* маршрутов ---
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found' });
+});
+
+// --- Глобальный обработчик ошибок в JSON ---
+app.use((err, _req, res, _next) => {
+  console.error('Unhandled error:', err);
+  res.status(500).json({ error: 'Internal server error' });
+});
+
+app.listen(PORT, () => {
+  console.log(`Server listening on port ${PORT}`);
+});
