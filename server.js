@@ -2540,40 +2540,6 @@ app.post('/api/admin/set-role', async (req, res) => {
 
 
 // ============================================================================
-// АВТОМАТИЧЕСКИЙ ИМПОРТ ГЛАВ С ВНЕШНИХ БИБЛИОТЕК В TELEGRAM ОТКЛЮЧЁН
-// ============================================================================
-const AUTO_IMPORT_ENABLED = false;
-const AUTO_IMPORT_INTERVAL_MS = 60 * 60 * 1000;
-const AUTO_IMPORT_LANGS = [];
-let isAutoImportRunning = false;
-let autoImportLastRunAt = null;
-let autoImportLastSummary = { disabled: true, reason: 'external_chapter_auto_import_disabled' };
-
-async function runScheduledMangaAutoImport() {
-  return { disabled: true, reason: 'external_chapter_auto_import_disabled', processedTitles: [], totalAddedChapters: 0 };
-}
-
-app.post('/api/admin/auto-import', (_req, res) => {
-  return res.status(410).json({
-    success: false,
-    disabled: true,
-    error: 'Автоматическая загрузка глав с внешних библиотек в Telegram отключена',
-  });
-});
-
-app.get('/api/admin/auto-import/status', (_req, res) => {
-  return res.json({
-    success: true,
-    enabled: false,
-    running: false,
-    intervalMs: AUTO_IMPORT_INTERVAL_MS,
-    allowedLangs: AUTO_IMPORT_LANGS,
-    lastRunAt: autoImportLastRunAt,
-    lastSummary: autoImportLastSummary,
-  });
-});
-
-// ============================================================================
 // ПРОКСИ-ШЛЮЗ ДЛЯ ОБРАЩЕНИЯ К ТАБЛИЦАМ SUPABASE ЧЕРЕЗ БЭКЕНД (БЕЗ УТЕЧКИ КЛЮЧЕЙ НА ФРОНТ)
 // ============================================================================
 const SUPABASE_GATEWAY_URL = String(
@@ -2745,6 +2711,39 @@ app.post('/api/db/query', async (req, res) => {
     });
   }
 });
+
+async function ensureVkMangaAndChaptersSchema() {
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS public.mangas (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        author TEXT DEFAULT '',
+        cover TEXT DEFAULT '',
+        description TEXT DEFAULT '',
+        is_hidden BOOLEAN DEFAULT FALSE,
+        tags JSONB DEFAULT '[]'::jsonb,
+        chapters_count INTEGER DEFAULT 0,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS public.chapters (
+        id BIGSERIAL PRIMARY KEY,
+        manga_id TEXT NOT NULL,
+        chapter_number INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        pages JSONB DEFAULT '[]'::jsonb,
+        source_library TEXT DEFAULT 'VK Article',
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE (manga_id, chapter_number)
+      )
+    `);
+    await pool.query(`ALTER TABLE public.chapters ADD COLUMN IF NOT EXISTS source_library TEXT DEFAULT 'VK Article'`).catch(() => {});
+  } catch (err) {
+    console.warn('[VK Import] Проверка схемы mangas/chapters:', err.message || err);
+  }
+}
 
 // ============================================================================
 // ИМПОРТ МАНГИ И ГЛАВ ИЗ СТАТЕЙ ВК В TELEGRAM И БД (Mcity)
@@ -2984,7 +2983,7 @@ async function runVkArticlesImport({
   };
 
   try {
-    await ensureMangaImportSchema();
+    await ensureVkMangaAndChaptersSchema();
 
     const params = new URLSearchParams({
       v: VK_API_VERSION,
@@ -3253,13 +3252,4 @@ app.use((err, _req, res, _next) => {
 
 app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
-  if (AUTO_IMPORT_ENABLED) {
-    console.log(`[AutoImport] Планировщик активен (интервал: ${Math.round(AUTO_IMPORT_INTERVAL_MS / 60000)} мин., языки: ${AUTO_IMPORT_LANGS.join(', ')})`);
-    setTimeout(() => {
-      runScheduledMangaAutoImport().catch((e) => console.error('[AutoImport] Initial run error:', e));
-    }, AUTO_IMPORT_INITIAL_DELAY_MS);
-    setInterval(() => {
-      runScheduledMangaAutoImport().catch((e) => console.error('[AutoImport] Scheduled run error:', e));
-    }, AUTO_IMPORT_INTERVAL_MS);
-  }
 });
