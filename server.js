@@ -3284,6 +3284,11 @@ function ymParseChapterNumber(text) {
   return null;
 }
 
+function ymIsServiceChapterLinkText(label) {
+  const s = String(label || '').trim().toLowerCase();
+  return !s || /читать с (первой|1-?й) главы|продолжить чтение|начать чтение/i.test(s);
+}
+
 function ymBuildPagesSignature(pages) {
   const arr = Array.isArray(pages) ? pages.filter(Boolean) : [];
   if (!arr.length) return '';
@@ -3419,9 +3424,20 @@ async function ymMirrorImage(imageUrl, fileTag, referer = 'https://yamiko.me/') 
   const safeName = `${String(fileTag || Date.now()).replace(/[^a-zA-Z0-9._-]/g, '_')}.${ext}`;
 
   if (TG_BOT_TOKEN && TG_STORAGE_CHAT_ID) {
-    const tgFileId = await uploadBufferToTelegram(buffer, safeName, mimeType, { asDocument: false });
-    if (tgFileId) {
-      return `/api/proxy-image?file_id=${encodeURIComponent(tgFileId)}`;
+    try {
+      const tgFileId = await uploadBufferToTelegram(buffer, safeName, mimeType, { asDocument: false });
+      if (tgFileId) {
+        return `/api/proxy-image?file_id=${encodeURIComponent(tgFileId)}`;
+      }
+    } catch (photoErr) {
+      const msg = String(photoErr && photoErr.message || photoErr || '');
+      if (/PHOTO_INVALID_DIMENSIONS|WEBP_MIME_TYPE|IMAGE_PROCESS_FAILED|dimension/i.test(msg)) {
+        const docFileId = await uploadBufferToTelegram(buffer, safeName, mimeType, { asDocument: true });
+        if (docFileId) {
+          return `/api/proxy-image?file_id=${encodeURIComponent(docFileId)}`;
+        }
+      }
+      throw photoErr;
     }
   }
 
@@ -3472,6 +3488,8 @@ async function ymParseMangaPage(mangaUrl) {
 
     const label = $(el).text().trim().replace(/\s+/g, ' ');
     const num = ymParseChapterNumber(label) ?? ymParseChapterNumber(absUrl);
+    if (num === null && ymIsServiceChapterLinkText(label)) return;
+
     const normTitle = ymNormalizeChapterTitleKey(label);
     const dedupKey = num !== null ? `num:${num}` : `title:${normTitle || absUrl}`;
 
@@ -3579,7 +3597,19 @@ async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
 
   if (existing) {
     summary.skippedDuplicateMangas += 1;
-    return { mangaId: String(existing.id), isDuplicate: true };
+    const existingRow = {
+      id: String(existing.id),
+      title: existing.title || parsedManga.title,
+      author: existing.author || parsedManga.author,
+      cover: existing.cover || '',
+      description: existing.description || parsedManga.description,
+      is_hidden: false,
+      tags: Array.isArray(existing.tags) && existing.tags.length > 0 ? existing.tags : parsedManga.tags,
+      chapters_count: Math.max(Number(existing.chapters_count || 0), Number(chaptersCount || 0)),
+    };
+    await syncMangaAndChapterToSupabaseGateway(existingRow, null);
+    summary.syncedMangas.push({ id: existingRow.id, title: existingRow.title, status: 'existing_synced' });
+    return { mangaId: existingRow.id, mangaRow: existingRow, isDuplicate: true };
   }
 
   let coverUrl = '';
@@ -3592,6 +3622,10 @@ async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
     }
   }
 
+  const cleanTags = Array.isArray(parsedManga.tags)
+    ? parsedManga.tags.map((t) => String(t || '').trim()).filter(Boolean)
+    : ['Yamiko'];
+
   const mangaRow = {
     id: parsedManga.candidateId,
     title: parsedManga.title,
@@ -3599,14 +3633,19 @@ async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
     cover: coverUrl,
     description: parsedManga.description,
     is_hidden: false,
-    tags: parsedManga.tags,
+    tags: cleanTags,
     chapters_count: chaptersCount,
   };
 
   await pool.query(
     `INSERT INTO public.mangas (id, title, author, cover, description, is_hidden, tags, chapters_count)
-     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
-     ON CONFLICT (id) DO NOTHING`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8)
+     ON CONFLICT (id) DO UPDATE SET
+       title = EXCLUDED.title,
+       author = COALESCE(NULLIF(EXCLUDED.author, ''), public.mangas.author),
+       cover = COALESCE(NULLIF(EXCLUDED.cover, ''), public.mangas.cover),
+       description = COALESCE(NULLIF(EXCLUDED.description, ''), public.mangas.description),
+       is_hidden = FALSE`,
     [
       mangaRow.id,
       mangaRow.title,
@@ -3614,14 +3653,15 @@ async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
       mangaRow.cover,
       mangaRow.description,
       mangaRow.is_hidden,
-      JSON.stringify(mangaRow.tags),
+      cleanTags,
       mangaRow.chapters_count,
     ]
   );
 
   await syncMangaAndChapterToSupabaseGateway(mangaRow, null);
   summary.createdMangas.push({ id: mangaRow.id, title: mangaRow.title, cover: coverUrl });
-  return { mangaId: mangaRow.id, isDuplicate: false };
+  summary.syncedMangas.push({ id: mangaRow.id, title: mangaRow.title, status: 'created_synced' });
+  return { mangaId: mangaRow.id, mangaRow, isDuplicate: false };
 }
 
 async function ymLoadExistingChapterIndexes(mangaId) {
@@ -3657,6 +3697,46 @@ async function ymLoadExistingChapterIndexes(mangaId) {
   }
 
   return { existingNumbers, existingNormTitles, existingPageSigs, maxSeq };
+}
+
+async function ymSaveAndSyncChapter(mangaId, mangaTitle, chapterSeq, chapterTitle, storedPages) {
+  const payloadPages = JSON.stringify(storedPages);
+  const existingByNum = await pool.query(
+    'SELECT id FROM public.chapters WHERE manga_id = $1 AND chapter_number = $2 LIMIT 1',
+    [String(mangaId), Number(chapterSeq)]
+  );
+
+  if (existingByNum.rows.length > 0) {
+    await pool.query(
+      `UPDATE public.chapters
+       SET title = $3, pages = $4::jsonb, source_library = 'Yamiko'
+       WHERE manga_id = $1 AND chapter_number = $2`,
+      [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages]
+    );
+  } else {
+    await pool.query(
+      `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library)
+       VALUES ($1, $2, $3, $4::jsonb, 'Yamiko')`,
+      [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages]
+    );
+  }
+
+  const countRes = await pool.query(
+    'UPDATE public.mangas SET chapters_count = (SELECT COUNT(*)::int FROM public.chapters WHERE manga_id = $1) WHERE id = $1 RETURNING chapters_count',
+    [String(mangaId)]
+  );
+  const realCount = countRes.rows[0] ? Number(countRes.rows[0].chapters_count || 0) : undefined;
+
+  await syncMangaAndChapterToSupabaseGateway(
+    realCount !== undefined ? { id: String(mangaId), title: mangaTitle, chapters_count: realCount } : null,
+    {
+      manga_id: String(mangaId),
+      chapter_number: Number(chapterSeq),
+      title: chapterTitle,
+      pages: storedPages,
+      source_library: 'Yamiko',
+    }
+  );
 }
 
 async function runYamikoImport({
@@ -3699,8 +3779,10 @@ async function runYamikoImport({
     inputUrls: rawInputUrls,
     discoveredMangaUrls: [],
     createdMangas: [],
+    syncedMangas: [],
     skippedDuplicateMangas: 0,
     addedChapters: [],
+    syncedChapters: [],
     skippedDuplicateChapters: 0,
     errors: [],
   };
@@ -3738,7 +3820,7 @@ async function runYamikoImport({
 
       try {
         const { manga, chapters } = await ymParseMangaPage(mangaUrl);
-        const { mangaId } = await ymResolveCanonicalManga(manga, chapters.length, summary);
+        const { mangaId, mangaRow } = await ymResolveCanonicalManga(manga, chapters.length, summary);
 
         if (processedMangaIdsInRun.has(mangaId)) {
           summary.skippedDuplicateMangas += 1;
@@ -3816,20 +3898,7 @@ async function runYamikoImport({
               chapterSeq = idx.maxSeq;
             }
 
-            await pool.query(
-              `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library)
-               VALUES ($1, $2, $3, $4::jsonb, 'Yamiko')
-               ON CONFLICT (manga_id, chapter_number) DO NOTHING`,
-              [mangaId, chapterSeq, ch.title, JSON.stringify(storedPages)]
-            );
-
-            await syncMangaAndChapterToSupabaseGateway(null, {
-              manga_id: mangaId,
-              chapter_number: chapterSeq,
-              title: ch.title,
-              pages: storedPages,
-              source_library: 'Yamiko',
-            });
+            await ymSaveAndSyncChapter(mangaId, mangaRow.title, chapterSeq, ch.title, storedPages);
 
             idx.existingNumbers.add(chapterSeq);
             if (ch.num !== null) idx.existingNumbers.add(Number(ch.num));
@@ -3839,23 +3908,19 @@ async function runYamikoImport({
             if (chapterSeq > idx.maxSeq) idx.maxSeq = chapterSeq;
 
             savedForManga += 1;
-            summary.addedChapters.push({
+            const addedInfo = {
               mangaId,
-              mangaTitle: manga.title,
+              mangaTitle: mangaRow.title,
+              chapterNumber: chapterSeq,
               chapterTitle: ch.title,
               pagesCount: storedPages.length,
-            });
+            };
+            summary.addedChapters.push(addedInfo);
+            summary.syncedChapters.push(addedInfo);
           } catch (chErr) {
             summary.errors.push(`Глава «${ch.title}»: ${chErr.message || chErr}`);
           }
         }
-
-        await pool
-          .query(
-            'UPDATE public.mangas SET chapters_count = (SELECT COUNT(*)::int FROM public.chapters WHERE manga_id = $1) WHERE id = $1',
-            [mangaId]
-          )
-          .catch(() => {});
       } catch (mErr) {
         summary.errors.push(`URL ${mangaUrl}: ${mErr.message || mErr}`);
       }
@@ -3902,19 +3967,4 @@ app.get('/api/admin/yamiko-import/status', (_req, res) => {
     lastRunAt: yamikoImportLastRunAt,
     lastSummary: yamikoImportLastSummary,
   });
-});
-
-// --- JSON 404 для всех неизвестных /api/* маршрутов ---
-app.use('/api', (_req, res) => {
-  res.status(404).json({ error: 'API endpoint not found' });
-});
-
-// --- Глобальный обработчик ошибок в JSON ---
-app.use((err, _req, res, _next) => {
-  console.error('Unhandled error:', err);
-  res.status(500).json({ error: 'Internal server error' });
-});
-
-app.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
 });
