@@ -3402,11 +3402,18 @@ async function ymDiscoverMangaUrls(startUrl, maxCatalogPages = 1, maxMangas = 20
   return discovered.slice(0, maxMangas);
 }
 
-async function ymMirrorImage(imageUrl, fileTag, referer = 'https://yamiko.me/') {
+/**
+ * Зеркалирование изображения:
+ * - Страницы глав отправляются в Telegram как файл (sendDocument) для сохранения исходного качества.
+ * - Превью/обложка манги зеркалируется отдельно в cover тайтла.
+ */
+async function ymMirrorImage(imageUrl, fileTag, referer = 'https://yamiko.me/', options = {}) {
   if (!imageUrl) return '';
   if (imageUrl.startsWith('/api/proxy-image') || imageUrl.startsWith('/uploads/')) {
     return imageUrl;
   }
+
+  const sendAsFile = Boolean(options && options.asDocument);
 
   const res = await fetch(imageUrl, {
     headers: {
@@ -3434,25 +3441,49 @@ async function ymMirrorImage(imageUrl, fileTag, referer = 'https://yamiko.me/') 
 
   if (TG_BOT_TOKEN && TG_STORAGE_CHAT_ID) {
     try {
-      const tgFileId = await uploadBufferToTelegram(buffer, safeName, mimeType, { asDocument: false });
+      const tgFileId = await uploadBufferToTelegram(buffer, safeName, mimeType, { asDocument: sendAsFile });
       if (tgFileId) {
         return `/api/proxy-image?file_id=${encodeURIComponent(tgFileId)}`;
       }
-    } catch (photoErr) {
-      const msg = String(photoErr && photoErr.message || photoErr || '');
-      if (/PHOTO_INVALID_DIMENSIONS|WEBP_MIME_TYPE|IMAGE_PROCESS_FAILED|dimension/i.test(msg)) {
-        const docFileId = await uploadBufferToTelegram(buffer, safeName, mimeType, { asDocument: true });
-        if (docFileId) {
-          return `/api/proxy-image?file_id=${encodeURIComponent(docFileId)}`;
+    } catch (tgErr) {
+      if (!sendAsFile) {
+        const msg = String(tgErr && tgErr.message || tgErr || '');
+        if (/PHOTO_INVALID_DIMENSIONS|WEBP_MIME_TYPE|IMAGE_PROCESS_FAILED|dimension/i.test(msg)) {
+          const docFileId = await uploadBufferToTelegram(buffer, safeName, mimeType, { asDocument: true });
+          if (docFileId) {
+            return `/api/proxy-image?file_id=${encodeURIComponent(docFileId)}`;
+          }
         }
       }
-      throw photoErr;
+      throw tgErr;
     }
   }
 
   const diskName = `${Date.now()}-${Math.round(Math.random() * 1e9)}-${safeName}`;
   await fs.promises.writeFile(path.join(tgMediaDir, diskName), buffer);
   return `/uploads/tg-media/${diskName}`;
+}
+
+function ymIsValidCoverCandidate(url, pageUrl) {
+  if (!url) return false;
+  const lower = String(url).toLowerCase();
+  if (
+    lower.includes('avatar') ||
+    lower.includes('logo') ||
+    lower.includes('icon') ||
+    lower.includes('emoji') ||
+    lower.includes('banner') ||
+    lower.includes('sprite') ||
+    lower.endsWith('.svg')
+  ) {
+    return false;
+  }
+  try {
+    const u = new URL(url, pageUrl);
+    return /^https?:$/i.test(u.protocol);
+  } catch {
+    return false;
+  }
 }
 
 async function ymParseMangaPage(mangaUrl) {
@@ -3472,11 +3503,24 @@ async function ymParseMangaPage(mangaUrl) {
     $('meta[property="og:description"]').attr('content')?.trim() ||
     '';
 
-  const coverRaw =
-    $('meta[property="og:image"]').attr('content') ||
-    $('[class*="cover"] img, [class*="poster"] img, main img').first().attr('data-src') ||
-    $('[class*="cover"] img, [class*="poster"] img, main img').first().attr('src');
-  const coverUrl = ymToAbsUrl(mangaUrl, coverRaw);
+  // Приоритетно берём обложку именно из карточек/блоков постера манги, затем og:image
+  const coverCandidates = [
+    $('[class*="cover"] img, [class*="poster"] img').first().attr('data-src'),
+    $('[class*="cover"] img, [class*="poster"] img').first().attr('data-original'),
+    $('[class*="cover"] img, [class*="poster"] img').first().attr('src'),
+    $('meta[property="og:image"]').attr('content'),
+    $('main img').first().attr('data-src'),
+    $('main img').first().attr('src'),
+  ];
+
+  let coverUrl = '';
+  for (const cand of coverCandidates) {
+    const abs = ymToAbsUrl(mangaUrl, cand);
+    if (abs && ymIsValidCoverCandidate(abs, mangaUrl)) {
+      coverUrl = abs;
+      break;
+    }
+  }
 
   const author =
     $('[class*="author"], [itemprop="author"]').first().text().trim() || 'Yamiko';
@@ -3600,6 +3644,13 @@ async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
   return images;
 }
 
+function ymIsBrokenOrExternalCover(coverVal) {
+  const s = String(coverVal || '').trim();
+  if (!s) return true;
+  if (s.startsWith('/api/proxy-image') || s.startsWith('/uploads/')) return false;
+  return /^https?:\/\//i.test(s);
+}
+
 async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
   const { rows: allMangas } = await pool.query(
     'SELECT id, title, cover, author, description, tags, chapters_count FROM public.mangas'
@@ -3621,17 +3672,23 @@ async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
     (parsedManga.normTitle ? byNormTitle.get(parsedManga.normTitle) : null) ||
     null;
 
+  const targetId = existing ? String(existing.id) : parsedManga.candidateId;
   let resolvedCoverUrl = existing && existing.cover ? String(existing.cover) : '';
-  if (!resolvedCoverUrl && parsedManga.coverRaw) {
+
+  if (parsedManga.coverRaw && ymIsBrokenOrExternalCover(resolvedCoverUrl)) {
     try {
-      resolvedCoverUrl = await ymMirrorImage(
+      const mirrored = await ymMirrorImage(
         parsedManga.coverRaw,
-        `${(existing && existing.id) || parsedManga.candidateId}_cover`,
-        parsedManga.sourceUrl
+        `${targetId}_cover`,
+        parsedManga.sourceUrl,
+        { asDocument: false }
       );
+      if (mirrored) {
+        resolvedCoverUrl = mirrored;
+      }
     } catch (err) {
       summary.errors.push(`Обложка «${parsedManga.title}»: ${err.message || err}`);
-      resolvedCoverUrl = parsedManga.coverRaw;
+      if (!resolvedCoverUrl) resolvedCoverUrl = parsedManga.coverRaw;
     }
   }
 
@@ -3642,7 +3699,6 @@ async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
         ? parsedManga.tags.map((t) => String(t || '').trim()).filter(Boolean)
         : ['Yamiko'];
 
-  const targetId = existing ? String(existing.id) : parsedManga.candidateId;
   const mangaRow = {
     id: targetId,
     title: (existing && existing.title) || parsedManga.title,
@@ -3901,7 +3957,8 @@ async function runYamikoImport({
             const storedPages = [];
             for (let p = 0; p < rawPages.length; p++) {
               const pageTag = `${mangaId}_ch${ch.num ?? i + 1}_p${p + 1}`;
-              const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, ch.url);
+              // Отправляем страницы глав в Telegram именно как файл (asDocument: true) для сохранения качества
+              const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, ch.url, { asDocument: true });
               if (savedPageUrl) storedPages.push(savedPageUrl);
               await ymSleep(pgDelay);
             }
@@ -4009,6 +4066,24 @@ app.use((err, _req, res, _next) => {
   console.error('Unhandled error:', err);
   res.status(500).json({ error: 'Internal server error' });
 });
+
+// --- Автозапуск импорта yamiko.me при старте сервера (если включён YAMIKO_AUTO_IMPORT=true) ---
+if (String(process.env.YAMIKO_AUTO_IMPORT || '').trim().toLowerCase() === 'true') {
+  const autoStartUrl = String(process.env.YAMIKO_START_URL || 'https://yamiko.me').trim();
+  const autoMaxMangas = Number(process.env.YAMIKO_MAX_MANGAS || 3);
+  const autoMaxChapters = Number(process.env.YAMIKO_MAX_CHAPTERS || 2);
+  const autoMaxCatalogPages = Number(process.env.YAMIKO_MAX_CATALOG_PAGES || 1);
+  setTimeout(() => {
+    runYamikoImport({
+      urls: [autoStartUrl],
+      maxMangas: autoMaxMangas,
+      maxCatalogPages: autoMaxCatalogPages,
+      maxChapters: autoMaxChapters,
+    }).catch((err) => {
+      console.error('[Yamiko Auto-Import on start]:', err && err.message ? err.message : err);
+    });
+  }, 4000);
+}
 
 app.listen(PORT, () => {
   console.log(`Server listening on port ${PORT}`);
