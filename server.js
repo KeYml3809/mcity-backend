@@ -441,10 +441,17 @@ async function uploadBufferToTelegram(buffer, fileName, mimeType, options = {}) 
   const endpoint = forceDocument ? 'sendDocument' : (isVideo ? 'sendVideo' : (isImage ? 'sendPhoto' : 'sendDocument'));
   const fieldName = forceDocument ? 'document' : (isVideo ? 'video' : (isImage ? 'photo' : 'document'));
 
+  const safeUploadName = forceDocument
+    ? String(fileName || 'page.jpg').replace(/\.webp$/i, '.jpg')
+    : (fileName || 'upload.bin');
+  const uploadMime = forceDocument
+    ? (String(mimeType || '').toLowerCase() === 'image/webp' ? 'image/jpeg' : (mimeType || 'image/jpeg'))
+    : (mimeType || 'application/octet-stream');
+
   const form = new FormData();
   form.append('chat_id', TG_STORAGE_CHAT_ID);
-  const blob = new Blob([buffer], { type: mimeType || 'application/octet-stream' });
-  form.append(fieldName, blob, fileName || 'upload.bin');
+  const blob = new Blob([buffer], { type: uploadMime });
+  form.append(fieldName, blob, safeUploadName);
 
   const tgRes = await fetch(`https://api.telegram.org/bot${TG_BOT_TOKEN}/${endpoint}`, {
     method: 'POST',
@@ -3433,15 +3440,18 @@ async function ymMirrorImage(imageUrl, fileTag, referer = 'https://yamiko.me/', 
     throw new Error('Пустой файл изображения');
   }
 
-  const ext =
-    mimeType === 'image/png' ? 'png' :
-    mimeType === 'image/webp' ? 'webp' :
-    mimeType === 'image/gif' ? 'gif' : 'jpg';
+  const forceJpgFile = Boolean(options && options.forceJpgFile);
+  const ext = forceJpgFile
+    ? 'jpg'
+    : (mimeType === 'image/png' ? 'png' :
+       mimeType === 'image/webp' ? 'webp' :
+       mimeType === 'image/gif' ? 'gif' : 'jpg');
+  const docMime = forceJpgFile ? 'image/jpeg' : mimeType;
   const safeName = `${String(fileTag || Date.now()).replace(/[^a-zA-Z0-9._-]/g, '_')}.${ext}`;
 
   if (TG_BOT_TOKEN && TG_STORAGE_CHAT_ID) {
     try {
-      const tgFileId = await uploadBufferToTelegram(buffer, safeName, mimeType, { asDocument: sendAsFile });
+      const tgFileId = await uploadBufferToTelegram(buffer, safeName, docMime, { asDocument: sendAsFile });
       if (tgFileId) {
         return `/api/proxy-image?file_id=${encodeURIComponent(tgFileId)}`;
       }
@@ -3958,7 +3968,7 @@ async function runYamikoImport({
             for (let p = 0; p < rawPages.length; p++) {
               const pageTag = `${mangaId}_ch${ch.num ?? i + 1}_p${p + 1}`;
               // Отправляем страницы глав в Telegram именно как файл (asDocument: true) для сохранения качества
-              const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, ch.url, { asDocument: true });
+              const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, ch.url, { asDocument: true, forceJpgFile: true });
               if (savedPageUrl) storedPages.push(savedPageUrl);
               await ymSleep(pgDelay);
             }
