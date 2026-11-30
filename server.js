@@ -3589,65 +3589,6 @@ async function ymParseMangaPage(mangaUrl) {
   };
 }
 
-function ymExtractNaturalPageOrderKey(urlStr) {
-  const cleanNoQ = ymStripQuery(urlStr);
-  // Look for explicit page index segments like /001.jpg, /page-2.webp, _03.png, /p14.jpg
-  const matches = [];
-  const re = /(?:^|[\/_\-.])(?:page|pg|p|img|frame)?[_-]?0*(\d{1,4})(?=\.(?:jpe?g|png|webp|gif)(?:$|[?#])|$)/gi;
-  let m;
-  while ((m = re.exec(cleanNoQ)) !== null) {
-    const val = parseInt(m[1], 10);
-    if (Number.isFinite(val)) {
-      matches.push({ num: val, index: m.index });
-    }
-  }
-  return matches;
-}
-
-function ymSortChapterPageUrls(rawUrls) {
-  if (!Array.isArray(rawUrls) || rawUrls.length <= 1) {
-    return Array.isArray(rawUrls) ? [...rawUrls] : [];
-  }
-
-  // Group by common prefix/path pattern so pages are ordered sequentially without breaking distinct chapters/assets
-  const enriched = rawUrls.map((u, idx) => {
-    const nums = ymExtractNaturalPageOrderKey(u);
-    const lastNum = nums.length > 0 ? nums[nums.length - 1].num : null;
-    const prefixKey = ymStripQuery(u).replace(/0*\d{1,4}(?=\.(?:jpe?g|png|webp|gif)(?:$|[?#]))/i, '#');
-    return { url: u, idx, lastNum, prefixKey };
-  });
-
-  // Check if most URLs share the same prefix pattern and have sequential/numeric page numbers
-  const freq = new Map();
-  for (const item of enriched) {
-    if (item.lastNum !== null) {
-      freq.set(item.prefixKey, (freq.get(item.prefixKey) || 0) + 1);
-    }
-  }
-
-  let dominantPrefix = '';
-  let maxFreq = 0;
-  for (const [k, c] of freq.entries()) {
-    if (c > maxFreq) {
-      maxFreq = c;
-      dominantPrefix = k;
-    }
-  }
-
-  if (maxFreq >= 2 && dominantPrefix) {
-    enriched.sort((a, b) => {
-      const aDom = a.prefixKey === dominantPrefix && a.lastNum !== null;
-      const bDom = b.prefixKey === dominantPrefix && b.lastNum !== null;
-      if (aDom && bDom && a.lastNum !== b.lastNum) {
-        return a.lastNum - b.lastNum;
-      }
-      return a.idx - b.idx;
-    });
-  }
-
-  return enriched.map((item) => item.url);
-}
-
 async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
   const html = await ymFetchHtml(chapterUrl, chapterUrl);
   const $ = cheerio.load(html);
@@ -3685,64 +3626,39 @@ async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
     images.push(abs);
   };
 
-  // 1. Check all <img> tags and common lazy-load / srcset attributes across the entire reader container
   $('img').each((_, el) => {
     const cls = String($(el).attr('class') || '').toLowerCase();
     const alt = String($(el).attr('alt') || '').toLowerCase();
-    if (/cover|poster|avatar|logo|icon|thumb|emoji/.test(`${cls} ${alt}`)) {
+    if (/cover|poster|avatar|logo|icon|thumb/.test(`${cls} ${alt}`)) {
       return;
     }
-
-    const attrCandidates = [
-      $(el).attr('data-src'),
-      $(el).attr('data-original'),
-      $(el).attr('data-lazy-src'),
-      $(el).attr('data-url'),
-      $(el).attr('data-full-src'),
-      $(el).attr('data-pages'),
-      $(el).attr('src'),
-    ];
-
-    for (const cand of attrCandidates) {
-      if (cand && /\.(jpe?g|png|webp)(\?|$)/i.test(cand)) {
-        pushImg(cand);
-      }
-    }
-
-    const srcset = String($(el).attr('srcset') || $(el).attr('data-srcset') || '').trim();
-    if (srcset) {
-      for (const part of srcset.split(',')) {
-        const candidateUrl = part.trim().split(/\s+/)[0];
-        if (candidateUrl && /\.(jpe?g|png|webp)(\?|$)/i.test(candidateUrl)) {
-          pushImg(candidateUrl);
-        }
-      }
+    const cand =
+      $(el).attr('data-src') ||
+      $(el).attr('data-original') ||
+      $(el).attr('data-lazy-src') ||
+      $(el).attr('src');
+    if (cand && /\.(jpe?g|png|webp)(\?|$)/i.test(cand)) {
+      pushImg(cand);
     }
   });
 
-  // 2. Check <source> tags inside <picture>
-  $('picture source').each((_, el) => {
-    const srcset = String($(el).attr('srcset') || $(el).attr('data-srcset') || '').trim();
-    if (srcset) {
-      for (const part of srcset.split(',')) {
-        const candidateUrl = part.trim().split(/\s+/)[0];
-        if (candidateUrl && /\.(jpe?g|png|webp)(\?|$)/i.test(candidateUrl)) {
-          pushImg(candidateUrl);
-        }
+  if (images.length === 0) {
+    const jsonMatches = html.match(/https?:\/\/[^"'\\\s]+\.(?:jpe?g|png|webp)(?:\?[^"'\\\s]*)?/gi) || [];
+    for (const u of jsonMatches) {
+      if (!/cover|poster|avatar|logo|icon|thumb|preview/i.test(u)) {
+        pushImg(u);
       }
-    }
-  });
-
-  // 3. Extract any chapter page image URLs embedded in scripts/JSON/data attributes
-  const decodedHtml = html.replace(/\\u002F/gi, '/').replace(/\\\//g, '/');
-  const scriptMatches = decodedHtml.match(/https?:\/\/[^"'\s<>\\]+\.(?:jpe?g|png|webp)(?:\?[^"'\s<>\\]*)?/gi) || [];
-  for (const u of scriptMatches) {
-    if (!/cover|poster|avatar|logo|icon|thumb|preview|emoji|banner/i.test(u)) {
-      pushImg(u);
     }
   }
 
-  return ymSortChapterPageUrls(images);
+  return images;
+}
+
+function ymIsBrokenOrExternalCover(coverVal) {
+  const s = String(coverVal || '').trim();
+  if (!s) return true;
+  if (s.startsWith('/api/proxy-image') || s.startsWith('/uploads/')) return false;
+  return /^https?:\/\//i.test(s);
 }
 
 async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
@@ -4051,12 +3967,9 @@ async function runYamikoImport({
             const storedPages = [];
             for (let p = 0; p < rawPages.length; p++) {
               const pageTag = `${mangaId}_ch${ch.num ?? i + 1}_p${p + 1}`;
-              // Отправляем каждую страницу главы в Telegram в том же порядке и в исходном количестве как файл JPG
+              // Отправляем страницы глав в Telegram именно как файл (asDocument: true) для сохранения качества
               const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, ch.url, { asDocument: true, forceJpgFile: true });
-              if (!savedPageUrl) {
-                throw new Error(`Не удалось зеркалировать страницу ${p + 1} из ${rawPages.length}`);
-              }
-              storedPages.push(savedPageUrl);
+              if (savedPageUrl) storedPages.push(savedPageUrl);
               await ymSleep(pgDelay);
             }
 
@@ -4164,8 +4077,10 @@ app.use((err, _req, res, _next) => {
   res.status(500).json({ error: 'Internal server error' });
 });
 
-// --- Автозапуск импорта yamiko.me при старте сервера (если включён YAMIKO_AUTO_IMPORT=true) ---
-if (String(process.env.YAMIKO_AUTO_IMPORT || '').trim().toLowerCase() === 'true') {
+// --- Автозапуск импорта yamiko.me при старте сервера ---
+// По умолчанию включён при старте сервера (отключается только при YAMIKO_AUTO_IMPORT=false)
+const yamikoAutoImportFlag = String(process.env.YAMIKO_AUTO_IMPORT ?? 'true').trim().toLowerCase();
+if (yamikoAutoImportFlag !== 'false' && yamikoAutoImportFlag !== '0') {
   const autoStartUrl = String(process.env.YAMIKO_START_URL || 'https://yamiko.me').trim();
   const autoMaxMangas = Number(process.env.YAMIKO_MAX_MANGAS || 3);
   const autoMaxChapters = Number(process.env.YAMIKO_MAX_CHAPTERS || 2);
