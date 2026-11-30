@@ -3613,12 +3613,14 @@ async function ymParseMangaPage(mangaUrl) {
 function ymExtractNaturalPageOrderKey(urlStr) {
   const cleanNoQ = ymStripQuery(urlStr);
   const matches = [];
-  const re = /(?:^|[\/_\-.])(?:page|pg|p|img|frame)?[_-]?0*(\d{1,4})(?=\.(?:jpe?g|png|webp|gif)(?:$|[?#])|$)/gi;
-  let m;
-  while ((m = re.exec(cleanNoQ)) !== null) {
-    const val = parseInt(m[1], 10);
-    if (Number.isFinite(val)) {
-      matches.push({ num: val, index: m.index });
+  const parts = cleanNoQ.split(/[^a-zA-Z0-9]+/);
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (/^0*\d{1,4}$/.test(seg)) {
+      const val = parseInt(seg, 10);
+      if (Number.isFinite(val)) {
+        matches.push({ num: val, index: i });
+      }
     }
   }
   return matches;
@@ -3666,28 +3668,39 @@ function ymSortChapterPageUrls(rawUrls) {
   return enriched.map((item) => item.url);
 }
 
+function ymExtractImageTokensFromText(text) {
+  const results = [];
+  if (!text || typeof text !== 'string') return results;
+  const s = text
+    .split('&#x2F;').join('/')
+    .split('&amp;').join('&')
+    .split('\\u002F').join('/')
+    .split('\u002F').join('/')
+    .split('\\/').join('/');
+
+  const tokenRe = /(?:https?:\/\/|\/)[^"'\s<>\\]+\.(?:jpe?g|png|webp)(?:\?[^"'\s<>\\]*)?/gi;
+  let m;
+  while ((m = tokenRe.exec(s)) !== null) {
+    if (m[0]) results.push(m[0]);
+  }
+  return results;
+}
+
 function ymCollectUrlsFromAnyValue(val, baseUrl, outSet) {
   if (!val) return;
   if (typeof val === 'string') {
-    const trimmed = val
-      .replace(/&#x2F;/gi, '/')
-      .replace(/&amp;/g, '&')
-      .replace(/\\u002F/gi, '/')
-      .replace(/\u002F/gi, '/')
-      .replace(/\\\//g, '/')
-      .replace(/\\//g, '/')
-      .trim();
+    const trimmed = val.trim();
     if (!trimmed) return;
     if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
       try {
         const parsed = JSON.parse(trimmed);
         ymCollectUrlsFromAnyValue(parsed, baseUrl, outSet);
         return;
-      } catch {}
+      } catch (_) {}
     }
-    const foundUrls = trimmed.match(/https?:\/\/[^"'\s<>\\]+\.(?:jpe?g|png|webp)(?:\?[^"'\s<>\\]*)?|\/[^"'\s<>\\]+\.(?:jpe?g|png|webp)(?:\?[^"'\s<>\\]*)?/gi);
-    if (foundUrls) {
-      for (const fu of foundUrls) {
+    const found = ymExtractImageTokensFromText(trimmed);
+    if (found.length > 0) {
+      for (const fu of found) {
         const abs = ymToAbsUrl(baseUrl, fu);
         if (abs) outSet.add(abs);
       }
@@ -3751,11 +3764,7 @@ async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
     const attribs = el && el.attribs ? el.attribs : {};
     for (const [attrName, attrVal] of Object.entries(attribs)) {
       if (!attrVal) continue;
-      if (
-        attrName === 'src' ||
-        attrName === 'srcset' ||
-        attrName.startsWith('data-')
-      ) {
+      if (attrName === 'src' || attrName === 'srcset' || attrName.startsWith('data-')) {
         ymCollectUrlsFromAnyValue(attrVal, chapterUrl, candidateSet);
       }
     }
@@ -3775,14 +3784,7 @@ async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
     ymCollectUrlsFromAnyValue($(el).attr('srcset') || $(el).attr('data-srcset') || '', chapterUrl, candidateSet);
   });
 
-  const decodedHtml = html
-    .replace(/&#x2F;/gi, '/')
-    .replace(/\\u002F/gi, '/')
-    .replace(/\u002F/gi, '/')
-    .replace(/\\\//g, '/')
-    .replace(/\\//g, '/');
-
-  ymCollectUrlsFromAnyValue(decodedHtml, chapterUrl, candidateSet);
+  ymCollectUrlsFromAnyValue(html, chapterUrl, candidateSet);
 
   const images = [];
   for (const abs of candidateSet) {
