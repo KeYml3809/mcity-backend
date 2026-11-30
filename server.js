@@ -2537,6 +2537,42 @@ app.post('/api/admin/set-role', async (req, res) => {
     return res.status(500).json({ success: false, error: err.message || 'Ошибка изменения роли пользователя' });
   }
 });
+
+
+// ============================================================================
+// АВТОМАТИЧЕСКИЙ ИМПОРТ ГЛАВ С ВНЕШНИХ БИБЛИОТЕК В TELEGRAM ОТКЛЮЧЁН
+// ============================================================================
+const AUTO_IMPORT_ENABLED = false;
+const AUTO_IMPORT_INTERVAL_MS = 60 * 60 * 1000;
+const AUTO_IMPORT_LANGS = [];
+let isAutoImportRunning = false;
+let autoImportLastRunAt = null;
+let autoImportLastSummary = { disabled: true, reason: 'external_chapter_auto_import_disabled' };
+
+async function runScheduledMangaAutoImport() {
+  return { disabled: true, reason: 'external_chapter_auto_import_disabled', processedTitles: [], totalAddedChapters: 0 };
+}
+
+app.post('/api/admin/auto-import', (_req, res) => {
+  return res.status(410).json({
+    success: false,
+    disabled: true,
+    error: 'Автоматическая загрузка глав с внешних библиотек в Telegram отключена',
+  });
+});
+
+app.get('/api/admin/auto-import/status', (_req, res) => {
+  return res.json({
+    success: true,
+    enabled: false,
+    running: false,
+    intervalMs: AUTO_IMPORT_INTERVAL_MS,
+    allowedLangs: AUTO_IMPORT_LANGS,
+    lastRunAt: autoImportLastRunAt,
+    lastSummary: autoImportLastSummary,
+  });
+});
+
 // ============================================================================
 // ПРОКСИ-ШЛЮЗ ДЛЯ ОБРАЩЕНИЯ К ТАБЛИЦАМ SUPABASE ЧЕРЕЗ БЭКЕНД (БЕЗ УТЕЧКИ КЛЮЧЕЙ НА ФРОНТ)
 // ============================================================================
