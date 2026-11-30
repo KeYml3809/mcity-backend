@@ -746,7 +746,7 @@ async function findAuthUserAcrossTables({ email, username, nickname, userId, pub
         email: au.email,
         nickname: meta.nickname || meta.username || cleanEmail.split('@')[0],
         username: meta.username || meta.nickname || cleanEmail.split('@')[0],
-        public_id: meta.publicId || meta.public_id || generatePublicIdServer(au.id),
+        public_id: meta.publicId || meta.public__id || generatePublicIdServer(au.id),
         _sourceTable: 'auth.users',
       });
     }
@@ -3330,9 +3330,6 @@ async function ymFetchHtml(url, referer = 'https://yamiko.me/') {
   return res.text();
 }
 
-/**
- * Автопоиск ссылок на мангу с главной страницы или страницы каталога yamiko.me
- */
 async function ymDiscoverMangaUrls(startUrl, maxCatalogPages = 1, maxMangas = 20) {
   const discovered = [];
   const seenMangaUrls = new Set();
@@ -3905,4 +3902,19 @@ app.get('/api/admin/yamiko-import/status', (_req, res) => {
     lastRunAt: yamikoImportLastRunAt,
     lastSummary: yamikoImportLastSummary,
   });
+});
+
+// --- JSON 404 для всех неизвестных /api/* маршрутов ---
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found' });
+});
+
+// --- Глобальный обработчик ошибок в JSON ---
+app.use((err, _req, res, _next) => {
+  console.error('Unhandled error:', err);
+  res.status(500).json({ error: 'Internal server error' });
+});
+
+app.listen(PORT, () => {
+  console.log(`Server listening on port ${PORT}`);
 });
