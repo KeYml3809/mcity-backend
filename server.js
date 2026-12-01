@@ -4312,7 +4312,8 @@ app.post('/api/manga-hub/search', async (req, res) => {
         }
       }
     } finally { mangaHubScanRunning = false; }
-    return res.json({ success: true, results: results.slice(0, 100), errors });
+    const queueStats = await persistMangaHubScanItems(results);
+    return res.json({ success: true, results: results.slice(0, 100), errors, queue: queueStats });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message || 'Ошибка поиска Manga Hub' });
   }
@@ -4436,10 +4437,11 @@ app.get('/api/manga-hub/queue', async (req, res) => {
   }
 });
 
-app.patch('/api/manga-hub/queue/:fingerprint/priority', async (req, res) => {
+app.patch('/api/manga-hub/queue/priority', async (req, res) => {
   try {
     await ensureMangaHubQueueTable();
-    const fingerprint = String(req.params.fingerprint || '');
+    const fingerprint = String(req.body?.fingerprint || '');
+    if (!fingerprint) return res.status(400).json({ success: false, error: 'Не указан fingerprint' });
     const priority = Math.max(-1000, Math.min(1000, Math.floor(Number(req.body?.priority) || 0)));
     const { rows } = await pool.query(
       'UPDATE public.manga_hub_queue SET priority = $1, updated_at = NOW() WHERE fingerprint = $2 RETURNING fingerprint, title, priority, status',
@@ -4453,10 +4455,11 @@ app.patch('/api/manga-hub/queue/:fingerprint/priority', async (req, res) => {
   }
 });
 
-app.patch('/api/manga-hub/queue/:fingerprint/status', async (req, res) => {
+app.patch('/api/manga-hub/queue/status', async (req, res) => {
   try {
     await ensureMangaHubQueueTable();
-    const fingerprint = String(req.params.fingerprint || '');
+    const fingerprint = String(req.body?.fingerprint || '');
+    if (!fingerprint) return res.status(400).json({ success: false, error: 'Не указан fingerprint' });
     const status = String(req.body?.status || '').trim().toLowerCase();
     const allowed = new Set(['pending', 'selected', 'done', 'skipped', 'error']);
     if (!allowed.has(status)) return res.status(400).json({ success: false, error: 'Недопустимый статус очереди' });
