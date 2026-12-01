@@ -4285,7 +4285,7 @@ async function mangaHubScanSources(sources, options = {}) {
             const fetched = await mangaHubFetchHtml(candidate.url);
             let item = mangaHubExtractMangaFromPage(fetched.html, fetched.url, sourceName);
             if (!item) continue;
-            item = await mangaHubExpandChapterList(item, { maxChapterPages: 80 });
+            item = await mangaHubExpandChapterList(item, { maxChapterPages: 1 });
             const titleKey = mangaHubNormalizeKey(item.title);
             if (titleKey && !seenTitles.has(`${sourceName}:${titleKey}`)) {
               seenTitles.add(`${sourceName}:${titleKey}`);
@@ -4320,7 +4320,7 @@ async function mangaHubScanSources(sources, options = {}) {
     mangaHubLastScanSummary = { scannedAt: mangaHubLastScanAt, count: results.length, errors };
     mangaHubScanRunning = false;
   }
-  return { items: results.slice(0, 300), errors, scannedAt: mangaHubLastScanAt };
+  return { items: results.slice(0, 3000), errors, scannedAt: mangaHubLastScanAt };
 }
 
 app.post('/api/manga-hub/scan', async (req, res) => {
