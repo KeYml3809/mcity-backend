@@ -4145,8 +4145,11 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
   });
   const chapterMap = new Map();
   const heading = mangaHubNormalizeText($('h1').first().text());
-  const headingNumber = heading.match(/(?:глава|chapter|chap\.?|ch\.?|episode|эпизод)\s*[-№#:]?\s*(\d+(?:[.,]\d+)?)/i)
-    || heading.match(/том\s*(\d+(?:[.,]\d+)?)/i);
+  const chapterContext = mangaHubNormalizeText($('body').text()).slice(0, 1800);
+  const headingNumber = heading.match(/(?:глава|chapter|chap\\.?|ch\\.?|episode|эпизод)\\s*[-№#:]?\\s*(\\d+(?:[.,]\\d+)?)/i)
+    || heading.match(/том\\s*(\\d+(?:[.,]\\d+)?)/i)
+    || chapterContext.match(/том\\s*\\d+\\s*[.·-]?\\s*глава\\s*(\\d+(?:[.,]\\d+)?)/i)
+    || chapterContext.match(/(?:глава|chapter)\\s*[-№#:]?\\s*(\\d+(?:[.,]\\d+)?)/i);
   if (headingNumber) chapterMap.set(`current:${pageUrl}`, { chapter: heading, chapterNumber: Number(headingNumber[1].replace(',', '.')), chapterUrl: pageUrl });
   $('a[href]').each((_, el) => {
     const label = mangaHubNormalizeText($(el).text());
@@ -4192,9 +4195,9 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
 async function mangaHubExpandChapterList(item, options = {}) {
   if (!item || !Array.isArray(item.chapters) || !item.chapters.length) return item;
   const host = (() => { try { return new URL(item.sourceUrl).hostname; } catch (_) { return ''; } })();
-  if (!host.includes('yamiko') && !host.includes('mangashi')) return item;
-  const target = Math.min(1000, Math.max(item.chapters.length, Number(item.totalChapters) || item.chapters.length));
-  const maxPages = Math.max(1, Math.min(100, Number(options.maxChapterPages) || 80));
+  if (!host.includes('yamiko') && !host.includes('mangashi') && !host.includes('mangahub')) return item;
+  const knownTotal = Number(item.totalChapters) || 0;
+  const target = Math.min(1000, knownTotal > 0 ? Math.max(item.chapters.length, knownTotal) : 500);
   const byUrl = new Map(item.chapters.filter(x => x.chapterUrl).map(x => [x.chapterUrl, x]));
   const visited = new Set();
   const pending = Array.from(byUrl.keys());
@@ -4241,6 +4244,7 @@ function mangaHubCandidateLinks(html, pageUrl, query = '') {
     }
     const path = new URL(href).pathname;
     if (path === '/' || /\.(?:jpg|jpeg|png|webp|gif|svg|css|js)$/i.test(path)) return;
+    if (new URL(pageUrl).hostname.includes('mangahub') && !/^\/title\//i.test(path)) return;
     if (!found.has(href)) found.set(href, label);
   });
   return Array.from(found, ([url, label]) => ({ url, label })).slice(0, 20);
@@ -4252,7 +4256,7 @@ async function mangaHubGetSourcePages(source) {
   const candidates = [root];
   const host = new URL(root).hostname;
   if (host.includes('yamiko')) candidates.push(...['/catalog','/manga','/updates'].map(p => mangaHubSafeUrl(p, root)));
-  if (host.includes('mangahub')) candidates.push(...['/catalog','/updates','/titles'].map(p => mangaHubSafeUrl(p, root)));
+  if (host.includes('mangahub')) candidates.push(...['/explore','/explore?page=2','/explore?page=3','/updates'].map(p => mangaHubSafeUrl(p, root)));
   if (host.includes('mangashi')) candidates.push(...['/manga','/catalog','/updates'].map(p => mangaHubSafeUrl(p, root)));
   return Array.from(new Set(candidates.filter(Boolean)));
 }
