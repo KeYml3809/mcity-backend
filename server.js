@@ -3082,7 +3082,8 @@ function ymNormalizeChapterTitleKey(str) {
 function ymParseChapterNumber(text) {
   const raw = String(text || '').trim();
   if (!raw) return null;
-  const m = raw.match(/(?:глав[аые]?|гл\.?|ch(?:apter)?)\s*[#№:.-]?\s*(\d+(?:[.,]\d+)?)/i);
+  // Сначала всегда ищем явное "Глава N" / "Chapter N"
+  const m = raw.match(/(?:глав[аые]?|гл\.?|ch(?:apter)?|episode|эпизод)\s*[#№:._/-]?\s*(\d+(?:[.,]\d+)?)/i);
   if (m) {
     const val = parseFloat(m[1].replace(',', '.'));
     return Number.isFinite(val) ? val : null;
@@ -3092,12 +3093,89 @@ function ymParseChapterNumber(text) {
     const val = parseFloat(rev[1].replace(',', '.'));
     return Number.isFinite(val) ? val : null;
   }
-  const fallback = raw.match(/(?:^|[\s#№/:-])(\d+(?:[.,]\d+)?)(?:$|[\s,–—|•:/-])/);
+  // Для fallback убираем упоминания тома ("Том 2", "Vol. 2", "v2"), чтобы том не путался с номером главы
+  const withoutVol = raw.replace(/\b(?:том|т\.?|vol(?:ume)?\.?|v)\s*[-#№:._]?\s*\d+(?:[.,]\d+)?/gi, ' ').trim();
+  if (!withoutVol) return null;
+  const fallback = withoutVol.match(/(?:^|[\s#№/:-])(\d+(?:[.,]\d+)?)(?:$|[\s,–—|•:/-])/);
   if (fallback) {
     const val = parseFloat(fallback[1].replace(',', '.'));
     return Number.isFinite(val) ? val : null;
   }
   return null;
+}
+
+// Извлекаем все ссылки/объекты глав из встроенного JSON (Next.js App Router / Nuxt / SPA)
+function ymExtractChaptersFromEmbeddedJson(html, pageUrl) {
+  const found = [];
+  const seen = new Set();
+  if (!html || typeof html !== 'string') return found;
+
+  const normalized = html
+    .replace(/\\\\"/g, '"')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\\//g, '/')
+    .replace(/\\\//g, '/')
+    .replace(/\\u002F/gi, '/');
+
+  let mangaPathPrefix = '';
+  try {
+    const u = new URL(pageUrl);
+    const pm = u.pathname.match(/^(\/(?:manga|title|comics|manhwa)\/[^/]+)/i);
+    if (pm) mangaPathPrefix = `${u.origin}${pm[1]}`;
+  } catch (_) {}
+
+  const addEntry = (num, url, label = '') => {
+    if (num == null || !Number.isFinite(num) || num < 1) return;
+    const abs = url ? ymToAbsUrl(pageUrl, url) : '';
+    if (!abs) return;
+    const key = `n:${num}:${abs}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push({
+      chapterNumber: num,
+      num,
+      chapter: label || `Глава ${num}`,
+      title: label || `Глава ${num}`,
+      chapterUrl: abs,
+      url: abs,
+    });
+  };
+
+  // 1. Прямые URL глав вида /manga/<slug>/chapter/<id_or_num>
+  const urlRe = /(?:https?:\/\/[^"'\s<>\\]+)?\/(?:manga|title|comics|manhwa)\/[^"'\s<>\\/]+\/(?:chapter|chapters|read)\/[^"'\s<>\\?&#]+/gi;
+  let um;
+  while ((um = urlRe.exec(normalized)) !== null) {
+    const rawHref = um[0];
+    const abs = ymToAbsUrl(pageUrl, rawHref);
+    if (!abs) continue;
+    // Если мы на странице конкретной манги, отсекаем чужие тайтлы
+    if (mangaPathPrefix && !abs.toLowerCase().startsWith(mangaPathPrefix.toLowerCase())) continue;
+    const num = ymParseChapterNumber(abs);
+    if (num != null) addEntry(num, abs);
+  }
+
+  // 2. JSON-объекты глав: {"id":123,"number":2,...} или {"slug":"...","chapter_number":2}
+  const objRe = /\{[^{}]{10,450}?"(?:chapter_number|chapterNumber|number|num)"\s*:\s*"?(\d+(?:\.\d+)?)"?[^{}]{0,300}\}/gi;
+  let om;
+  while ((om = objRe.exec(normalized)) !== null) {
+    const chunk = om[0];
+    const num = Number(om[1]);
+    if (!Number.isFinite(num) || num < 1) continue;
+    const urlM = chunk.match(/"(?:url|href|path|link)"\s*:\s*"([^"]+)"/i);
+    const slugM = chunk.match(/"(?:slug|id|chapter_id|chapterId)"\s*:\s*"?([a-zA-Z0-9_-]{1,80})"?/i);
+    const titleM = chunk.match(/"(?:title|name)"\s*:\s*"([^"]{1,100})"/i);
+    let candUrl = '';
+    if (urlM && /chapter|read|ch/i.test(urlM[1])) {
+      candUrl = urlM[1];
+    } else if (slugM && mangaPathPrefix) {
+      candUrl = `${mangaPathPrefix}/chapter/${slugM[1]}`;
+    }
+    if (candUrl) {
+      addEntry(num, candUrl, titleM ? ymDecodeJsonString(titleM[1]) : `Глава ${num}`);
+    }
+  }
+
+  return found;
 }
 
 function ymIsServiceChapterLinkText(label) {
@@ -3555,13 +3633,7 @@ async function ymParseMangaPage(mangaUrl) {
     .replace(/\s*[|—–-].*(ямико|yamiko|читать манхву|читать мангу|онлайн).*$/i, '')
     .trim() || rawTitle;
 
-  const description =
-    $('[class*="description"], [class*="synopsis"], [itemprop="description"]')
-      .first()
-      .text()
-      .trim() ||
-    $('meta[property="og:description"]').attr('content')?.trim() ||
-    '';
+  const description = '';
 
   const coverUrl = ymExtractBestCoverFromDom($, html, mangaUrl, title);
   const embedded = ymExtractEmbeddedJsonMeta(html, mangaUrl);
@@ -3601,6 +3673,19 @@ async function ymParseMangaPage(mangaUrl) {
       });
     }
   });
+
+  // Добираем главы из встроенного JSON (Next.js / SPA), где часто лежит полный список глав 1..N
+  for (const jch of ymExtractChaptersFromEmbeddedJson(html, mangaUrl)) {
+    const k = `num:${jch.num}`;
+    if (!chaptersByKey.has(k)) {
+      chaptersByKey.set(k, {
+        url: jch.url,
+        num: jch.num,
+        normTitle: ymNormalizeChapterTitleKey(jch.title),
+        title: jch.title,
+      });
+    }
+  }
 
   const chapters = Array.from(chaptersByKey.values())
     .map((ch, rawIdx) => ({ ...ch, _rawIdx: rawIdx }))
@@ -3962,7 +4047,7 @@ async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
     title: (existing && existing.title) || parsedManga.title,
     author: (existing && existing.author) || parsedManga.author,
     cover: resolvedCoverUrl,
-    description: (existing && existing.description) || parsedManga.description,
+    description: (existing && existing.description) || '',
     is_hidden: false,
     tags: cleanTags,
     chapters_count: Math.max(Number((existing && existing.chapters_count) || 0), Number(chaptersCount || 0)),
@@ -4219,152 +4304,103 @@ async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1,
         processedMangaIdsInRun.add(mangaId);
 
         const idx = await ymLoadExistingChapterIndexes(mangaId);
-        const seenInRunKeys = new Set();
         let savedForManga = 0;
 
-        // Проверяем страницы внутри глав текущей манги:
-        // если в главе не хватает страниц или она ещё не загружена, докачиваем недостающие страницы
-        // и переходим дальше только когда в текущей главе/манге не останется нескачанных страниц
-        const attemptedChapterUrls = new Set();
-        let passNum = 0;
-        const maxPasses = Math.max(2, chapters.length + 2);
+        // Строим карту глав по целому номеру и идём СТРОГО по порядку 1 -> 2 -> 3...
+        const ymChaptersByNum = new Map();
+        for (const ch of chapters) {
+          if (ch && ch.num != null && Number.isFinite(Number(ch.num))) {
+            const n = Math.floor(Number(ch.num));
+            if (n >= 1 && !ymChaptersByNum.has(n)) {
+              ymChaptersByNum.set(n, { chapter: ch.title || `Глава ${n}`, chapterNumber: n, chapterUrl: ch.url });
+            }
+          }
+        }
+        const parsedPseudoManga = {
+          sourceUrl: mangaUrl,
+          source: 'Yamiko',
+          cover: manga.coverRaw || '',
+        };
+        const maxExpected = Math.max(
+          idx.maxSeq + limitChapters,
+          Array.from(ymChaptersByNum.keys()).reduce((m, n) => Math.max(m, n), 0),
+          1
+        );
+        let prevChapUrl = ymChaptersByNum.get(1)?.chapterUrl || null;
 
-        while (savedForManga < limitChapters && passNum < maxPasses) {
-          passNum += 1;
-          let progressedInPass = false;
+        for (let expectedNum = 1; expectedNum <= maxExpected && savedForManga < limitChapters; expectedNum++) {
+          const existingChap = idx.existingChapterPagesMap.get(`num:${expectedNum}`) || null;
+          if (existingChap && existingChap.pagesCount > 0) {
+            summary.skippedDuplicateChapters += 1;
+            const knownRef = ymChaptersByNum.get(expectedNum);
+            prevChapUrl = knownRef?.chapterUrl || mangaHubBuildSequentialChapterUrl(mangaUrl, prevChapUrl, expectedNum) || prevChapUrl;
+            continue;
+          }
 
-          for (let i = 0; i < chapters.length; i++) {
-            if (savedForManga >= limitChapters) break;
-            const ch = chapters[i];
-            if (!ch || !ch.url || attemptedChapterUrls.has(ch.url)) continue;
-
-            const normTitle = ch.normTitle || ymNormalizeChapterTitleKey(ch.title);
-            const numKey = ch.num !== null && Number.isFinite(ch.num) ? `num:${ch.num}` : null;
-            const titleKey = normTitle ? `title:${normTitle}` : null;
-
-            const dupInRun = (numKey && seenInRunKeys.has(numKey)) || (titleKey && seenInRunKeys.has(titleKey));
-            if (dupInRun) {
-              attemptedChapterUrls.add(ch.url);
+          await ymJitter(chapDelay);
+          try {
+            const targetChap = await mangaHubFindNextSequentialChapter(parsedPseudoManga, ymChaptersByNum, expectedNum, prevChapUrl);
+            if (!targetChap || !targetChap.chapterUrl) {
+              // Жёсткая остановка: следующей по порядку главы нет — НЕ перепрыгиваем на 311-ю!
+              summary.errors.push(`«${mangaRow.title}»: остановлено на главе ${expectedNum} (пропуск глав заблокирован)`);
+              break;
+            }
+            prevChapUrl = targetChap.chapterUrl;
+            const resolvedTitle = targetChap.chapter || `Глава ${expectedNum}`;
+            if (!mcityIsRussianChapter({ title: resolvedTitle })) {
               summary.skippedDuplicateChapters += 1;
               continue;
             }
 
-            attemptedChapterUrls.add(ch.url);
-            if (numKey) seenInRunKeys.add(numKey);
-            if (titleKey) seenInRunKeys.add(titleKey);
-
-            await ymJitter(chapDelay);
-
-            try {
-              const detectedMeta = await ymExtractChapterMetaFromHtml(ch.url, ch.title, ch.num);
-              const resolvedNum = detectedMeta.num !== null && Number.isFinite(Number(detectedMeta.num))
-                ? Number(detectedMeta.num)
-                : (ch.num !== null && Number.isFinite(Number(ch.num)) ? Number(ch.num) : null);
-              const resolvedTitle = detectedMeta.title || ch.title || (resolvedNum !== null ? `Глава ${resolvedNum}` : 'Глава');
-              const resolvedNumKey = resolvedNum !== null ? `num:${resolvedNum}` : numKey;
-              const resolvedNormTitle = ymNormalizeChapterTitleKey(resolvedTitle) || normTitle;
-              const resolvedTitleKey = resolvedNormTitle ? `title:${resolvedNormTitle}` : titleKey;
-
-              const rawPages = await ymParseChapterImages(ch.url, manga.coverRaw);
-              if (!rawPages.length) {
-                summary.errors.push(`Глава «${resolvedTitle}»: страницы не найдены`);
-                continue;
-              }
-
-              const existingChap =
-                (resolvedNumKey && idx.existingChapterPagesMap.get(resolvedNumKey)) ||
-                (resolvedTitleKey && idx.existingChapterPagesMap.get(resolvedTitleKey)) ||
-                null;
-
-              // Проверяем страницы внутри главы: если глава уже есть в БД и её страниц не меньше, чем в источнике,
-              // пропускаем её; если страниц меньше или нет — добираем все страницы этой главы
-              if (existingChap && existingChap.pagesCount >= rawPages.length && existingChap.pagesCount > 0) {
-                summary.skippedDuplicateChapters += 1;
-                continue;
-              }
-
-              const storedPages = existingChap && Array.isArray(existingChap.pages)
-                ? [...existingChap.pages]
-                : [];
-
-              for (let p = storedPages.length; p < rawPages.length; p++) {
-                const pageTag = `${mangaId}_ch${resolvedNum ?? i + 1}_p${p + 1}`;
-                const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, ch.url, {
-                  asDocument: true,
-                  forceJpgFile: true,
-                });
-                if (!savedPageUrl) {
-                  throw new Error(`Не удалось зеркалировать страницу ${p + 1} из ${rawPages.length}`);
-                }
-                storedPages.push(savedPageUrl);
-                await ymSleep(pgDelay);
-              }
-
-              if (!storedPages.length) {
-                summary.errors.push(`Глава «${resolvedTitle}»: не удалось сохранить страницы`);
-                continue;
-              }
-
-              let chapterSeq;
-              if (resolvedNum !== null && Number.isFinite(resolvedNum)) {
-                chapterSeq = resolvedNum;
-              } else if (existingChap && Number.isFinite(Number(existingChap.chapterNumber))) {
-                chapterSeq = Number(existingChap.chapterNumber);
-              } else {
-                idx.maxSeq += 1;
-                while (idx.existingNumbers.has(idx.maxSeq)) {
-                  idx.maxSeq += 1;
-                }
-                chapterSeq = idx.maxSeq;
-              }
-
-              await ymSaveAndSyncChapter(mangaId, mangaRow.title, chapterSeq, resolvedTitle, storedPages);
-
-              const updatedChapInfo = {
-                chapterNumber: chapterSeq,
-                title: ch.title,
-                pages: storedPages,
-                pagesCount: storedPages.length,
-              };
-              idx.existingNumbers.add(chapterSeq);
-              if (ch.num !== null) idx.existingNumbers.add(Number(ch.num));
-              if (resolvedNormTitle) idx.existingNormTitles.add(resolvedNormTitle);
-              if (resolvedNumKey) idx.existingChapterPagesMap.set(resolvedNumKey, updatedChapInfo);
-              if (resolvedTitleKey) idx.existingChapterPagesMap.set(resolvedTitleKey, updatedChapInfo);
-              if (chapterSeq > idx.maxSeq) idx.maxSeq = chapterSeq;
-
-              savedForManga += 1;
-              progressedInPass = true;
-              const addedInfo = {
-                mangaId,
-                mangaTitle: mangaRow.title,
-                chapterNumber: chapterSeq,
-                chapterTitle: resolvedTitle,
-                pagesCount: storedPages.length,
-              };
-              summary.addedChapters.push(addedInfo);
-              summary.syncedChapters.push(addedInfo);
-            } catch (chErr) {
-              summary.errors.push(`Глава «${ch.title}»: ${chErr.message || chErr}`);
+            const rawPages = Array.isArray(targetChap._prefetchedPages) && targetChap._prefetchedPages.length > 0
+              ? targetChap._prefetchedPages
+              : await ymParseChapterImages(targetChap.chapterUrl, manga.coverRaw);
+            if (!rawPages.length) {
+              summary.errors.push(`Глава «${resolvedTitle}»: страницы не найдены`);
+              break;
             }
-          }
 
-          const hasUnfinishedPagesInCurrentManga = chapters.some((c) => {
-            if (!c || !c.url || attemptedChapterUrls.has(c.url)) return false;
-            const cNorm = c.normTitle || ymNormalizeChapterTitleKey(c.title);
-            const cNumKey = c.num !== null && Number.isFinite(c.num) ? `num:${c.num}` : null;
-            const cTitleKey = cNorm ? `title:${cNorm}` : null;
-            const foundExisting =
-              (cNumKey && idx.existingChapterPagesMap.get(cNumKey)) ||
-              (cTitleKey && idx.existingChapterPagesMap.get(cTitleKey)) ||
-              null;
-            return !foundExisting || foundExisting.pagesCount === 0;
-          });
+            const storedPages = [];
+            for (let p = 0; p < rawPages.length; p++) {
+              const pageTag = `${mangaId}_ch${expectedNum}_p${p + 1}`;
+              const savedPageUrl = await ymMirrorImage(rawPages[p], pageTag, targetChap.chapterUrl, {
+                asDocument: true,
+                forceJpgFile: true,
+              });
+              if (!savedPageUrl) {
+                throw new Error(`Не удалось зеркалировать страницу ${p + 1} из ${rawPages.length}`);
+              }
+              storedPages.push(savedPageUrl);
+              await ymSleep(pgDelay);
+            }
 
-          if (!hasUnfinishedPagesInCurrentManga && !progressedInPass) {
-            break;
-          }
-          if (!hasUnfinishedPagesInCurrentManga) {
+            if (!storedPages.length) {
+              summary.errors.push(`Глава «${resolvedTitle}»: не удалось сохранить страницы`);
+              break;
+            }
+
+            await ymSaveAndSyncChapter(mangaId, mangaRow.title, expectedNum, resolvedTitle, storedPages);
+            idx.existingNumbers.add(expectedNum);
+            idx.existingChapterPagesMap.set(`num:${expectedNum}`, {
+              chapterNumber: expectedNum,
+              title: resolvedTitle,
+              pages: storedPages,
+              pagesCount: storedPages.length,
+            });
+            if (expectedNum > idx.maxSeq) idx.maxSeq = expectedNum;
+
+            savedForManga += 1;
+            const addedInfo = {
+              mangaId,
+              mangaTitle: mangaRow.title,
+              chapterNumber: expectedNum,
+              chapterTitle: resolvedTitle,
+              pagesCount: storedPages.length,
+            };
+            summary.addedChapters.push(addedInfo);
+            summary.syncedChapters.push(addedInfo);
+          } catch (chErr) {
+            summary.errors.push(`Глава ${expectedNum}: ${chErr.message || chErr}`);
             break;
           }
         }
@@ -4561,15 +4597,9 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
   // Точная вертикальная обложка (исключая og:image промо-баннер Ямико)
   const cover = ymExtractBestCoverFromDom($, html, pageUrl, title);
 
-  // Точные Жанры, Теги и Описание (с поддержкой раздела «Описание», «Жанры и теги» и JSON-гидратации)
+  // Точные Жанры и Теги (с поддержкой раздела «Жанры и теги» и JSON-гидратации); описание не подгружается
   const embedded = ymExtractEmbeddedJsonMeta(html, pageUrl);
-  const domDesc = ymExtractDescriptionFromDom($);
-  const description = mangaHubNormalizeText(
-    (domDesc && domDesc.length >= 20 ? domDesc : '')
-    || embedded.description
-    || domDesc
-    || ''
-  );
+  const description = '';
   const domGT = ymExtractGenresAndTagsFromDom($);
   const genres = domGT.genres.length > 0 ? domGT.genres : embedded.genres;
   const tags = domGT.tags.length > 0 ? domGT.tags : embedded.tags;
@@ -4621,6 +4651,18 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
       chapterMap.set(key, { chapter: chapterTitle, chapterNumber, chapterUrl: href });
     }
   });
+
+  // Добираем главы из встроенного JSON (Next.js / SPA)
+  for (const jch of ymExtractChaptersFromEmbeddedJson(html, pageUrl)) {
+    const k = `n:${jch.chapterNumber}`;
+    if (!chapterMap.has(k)) {
+      chapterMap.set(k, {
+        chapter: jch.chapter,
+        chapterNumber: jch.chapterNumber,
+        chapterUrl: jch.chapterUrl,
+      });
+    }
+  }
 
   const chapters = Array.from(chapterMap.values()).sort((a, b) => {
     if (a.chapterNumber == null && b.chapterNumber == null) return a.chapter.localeCompare(b.chapter, 'ru');
@@ -5143,7 +5185,7 @@ async function mangaHubResolveOrCreateManga(parsedManga, chaptersCount) {
   const releaseYear = parsedManga.releaseYear || parsedManga.release_year || existing?.release_year || '';
   const finalTitle = (existing && existing.title) || parsedManga.title;
   const finalAuthor = parsedManga.author || (existing && existing.author) || parsedManga.source || 'Mcity';
-  const finalDesc = parsedManga.description || (existing && existing.description) || '';
+  const finalDesc = (existing && existing.description) || '';
   const localChaptersCount = Number(existing?.chapters_count || 0);
 
   await pool.query(
@@ -5269,7 +5311,7 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
       title,
       author: parsedMeta?.author || item?.author || sourceName,
       cover: coverRaw,
-      description: parsedMeta?.description || item?.description || '',
+      description: '',
       status: mangaStatus,
       mediaType: parsedMeta?.mediaType || 'Манхва',
       releaseYear: parsedMeta?.releaseYear || '',
@@ -5358,10 +5400,42 @@ function mangaHubBuildSequentialChapterUrl(sourceUrl, prevChapterUrl, targetNum)
   return null;
 }
 
+async function mangaHubVerifyChapterNumberFromPage(chapterUrl, expectedNum, excludeCoverUrl = '') {
+  try {
+    const fetched = await mangaHubFetchHtml(chapterUrl, chapterUrl);
+    const $ = cheerio.load(fetched.html);
+    const h1 = mangaHubNormalizeText($('h1').first().text());
+    const ogTitle = mangaHubNormalizeText($('meta[property="og:title"]').attr('content'));
+    const docTitle = mangaHubNormalizeText($('title').first().text());
+    const detected =
+      ymParseChapterNumber(h1) ??
+      ymParseChapterNumber(ogTitle) ??
+      ymParseChapterNumber(docTitle);
+
+    // ЖЁСТКАЯ ПРОВЕРКА: если на странице явно указан другой номер главы (например 311 вместо 2) — ОТКЛОНЯЕМ!
+    if (detected != null && Number.isFinite(detected) && Math.floor(detected) !== expectedNum) {
+      return { ok: false, detectedNum: detected, title: h1 || ogTitle || docTitle };
+    }
+    return {
+      ok: true,
+      detectedNum: detected ?? expectedNum,
+      title: (h1 && !/^глава$/i.test(h1) ? h1 : '') || `Глава ${expectedNum}`,
+      html: fetched.html,
+      finalUrl: fetched.url,
+    };
+  } catch (_) {
+    return { ok: false, detectedNum: null, title: '' };
+  }
+}
+
 async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, targetNum, prevChapterUrl) {
   // 1. Проверяем, есть ли уже нужный номер в собранном списке глав
   if (chaptersByNum.has(targetNum)) {
-    return chaptersByNum.get(targetNum);
+    const cand = chaptersByNum.get(targetNum);
+    const check = await mangaHubVerifyChapterNumberFromPage(cand.chapterUrl, targetNum, parsedManga.cover);
+    if (check.ok) {
+      return { ...cand, chapter: check.title || cand.chapter || `Глава ${targetNum}`, chapterNumber: targetNum };
+    }
   }
 
   // 2. Переходим на страницу предыдущей главы и ищем прямую ссылку на следующую главу (targetNum)
@@ -5370,10 +5444,24 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
       const prevPage = await mangaHubFetchHtml(prevChapterUrl, parsedManga.sourceUrl);
       const $ = cheerio.load(prevPage.html);
 
-      // Ищем ссылку с rel="next", текстом "Следующая" / "Вперёд" или с номером targetNum
-      let nextCandidate = null;
+      // 2a. Сначала извлекаем все главы из JSON-гидратации страницы предыдущей главы
+      for (const jch of ymExtractChaptersFromEmbeddedJson(prevPage.html, prevPage.url)) {
+        const n = Math.floor(Number(jch.chapterNumber));
+        if (n >= 1 && !chaptersByNum.has(n)) {
+          chaptersByNum.set(n, { chapter: jch.chapter, chapterNumber: n, chapterUrl: jch.chapterUrl });
+        }
+      }
+      if (chaptersByNum.has(targetNum)) {
+        const cand = chaptersByNum.get(targetNum);
+        const check = await mangaHubVerifyChapterNumberFromPage(cand.chapterUrl, targetNum, parsedManga.cover);
+        if (check.ok) {
+          return { ...cand, chapter: check.title || cand.chapter || `Глава ${targetNum}`, chapterNumber: targetNum };
+        }
+      }
+
+      // 2b. Ищем ссылку с rel="next", текстом "Следующая" / "Вперёд" или с явным номером targetNum
+      const candidatesFromLinks = [];
       $('a[href]').each((_, el) => {
-        if (nextCandidate) return;
         const href = mangaHubSafeUrl($(el).attr('href'), prevPage.url);
         if (!href || href === prevPage.url) return;
         const label = mangaHubNormalizeText($(el).text());
@@ -5382,51 +5470,46 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
 
         const numFromLink = ymParseChapterNumber(label) ?? ymParseChapterNumber(href);
         if (numFromLink === targetNum) {
-          nextCandidate = { chapter: label || `Глава ${targetNum}`, chapterNumber: targetNum, chapterUrl: href };
+          candidatesFromLinks.unshift({ chapter: label || `Глава ${targetNum}`, chapterNumber: targetNum, chapterUrl: href });
           return;
         }
         if (rel === 'next' || /следующ|впер[её]д|next\s*chapter/i.test(`${label} ${aria}`)) {
           if (numFromLink == null || numFromLink === targetNum) {
-            nextCandidate = { chapter: `Глава ${targetNum}`, chapterNumber: targetNum, chapterUrl: href };
+            candidatesFromLinks.push({ chapter: `Глава ${targetNum}`, chapterNumber: targetNum, chapterUrl: href });
           }
         }
       });
 
-      if (nextCandidate) {
-        chaptersByNum.set(targetNum, nextCandidate);
-        return nextCandidate;
-      }
-
-      // Проверяем все найденные ссылки на странице предыдущей главы
-      const nearby = mangaHubExtractMangaFromPage(prevPage.html, prevPage.url, parsedManga.source);
-      for (const ch of (nearby?.chapters || [])) {
-        if (ch.chapterNumber != null && Number.isFinite(Number(ch.chapterNumber))) {
-          const n = Math.floor(Number(ch.chapterNumber));
-          if (!chaptersByNum.has(n)) chaptersByNum.set(n, ch);
+      for (const cand of candidatesFromLinks) {
+        const check = await mangaHubVerifyChapterNumberFromPage(cand.chapterUrl, targetNum, parsedManga.cover);
+        if (check.ok) {
+          const verified = { chapter: check.title || cand.chapter, chapterNumber: targetNum, chapterUrl: check.finalUrl || cand.chapterUrl };
+          chaptersByNum.set(targetNum, verified);
+          return verified;
         }
-      }
-      if (chaptersByNum.has(targetNum)) {
-        return chaptersByNum.get(targetNum);
       }
     } catch (_) {}
   }
 
-  // 3. Пробуем прямой URL по шаблону /manga/<slug>/chapter/<targetNum>
+  // 3. Пробуем прямой URL по шаблону /manga/<slug>/chapter/<targetNum> и ОБЯЗАТЕЛЬНО проверяем реальный номер главы
   const directUrl = mangaHubBuildSequentialChapterUrl(parsedManga.sourceUrl, prevChapterUrl, targetNum);
   if (directUrl) {
-    try {
-      const testPages = await mangaHubExtractChapterPageImages(directUrl, parsedManga.cover);
-      if (testPages.length > 0) {
-        const synthesized = {
-          chapter: `Глава ${targetNum}`,
-          chapterNumber: targetNum,
-          chapterUrl: directUrl,
-          _prefetchedPages: testPages,
-        };
-        chaptersByNum.set(targetNum, synthesized);
-        return synthesized;
-      }
-    } catch (_) {}
+    const check = await mangaHubVerifyChapterNumberFromPage(directUrl, targetNum, parsedManga.cover);
+    if (check.ok) {
+      try {
+        const testPages = await mangaHubExtractChapterPageImages(check.finalUrl || directUrl, parsedManga.cover);
+        if (testPages.length > 0) {
+          const synthesized = {
+            chapter: check.title || `Глава ${targetNum}`,
+            chapterNumber: targetNum,
+            chapterUrl: check.finalUrl || directUrl,
+            _prefetchedPages: testPages,
+          };
+          chaptersByNum.set(targetNum, synthesized);
+          return synthesized;
+        }
+      } catch (_) {}
+    }
   }
 
   return null;
