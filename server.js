@@ -4166,8 +4166,8 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     return a.chapterNumber - b.chapterNumber;
   }).slice(0, 500);
   const statusText = mangaHubNormalizeText($('body').text());
-  const status = /заверш[её]н|completed|finished|полностью заверш/i.test(statusText) ? 'completed'
-    : /онгоинг|продолжается|ongoing|выпускается|в процессе/i.test(statusText) ? 'ongoing' : 'unknown';
+  const status = /заверш[её]н|completed|finished|полностью заверш/i.test(statusText) ? 'Завершён'
+    : /онгоинг|продолжается|ongoing|выпускается|в процессе/i.test(statusText) ? 'Онгоинг' : 'Неизвестно';
   const totalMatch = statusText.match(/(\d{1,5})\s*(?:глав(?:а|ы)?|chapters?)/i);
   const totalChapters = totalMatch ? Number(totalMatch[1]) : chapters.length;
   return {
@@ -4297,7 +4297,7 @@ async function mangaHubScanSources(sources, options = {}) {
                   cover: item.cover,
                   description: item.description,
                   totalChapters: item.totalChapters || item.chapters.length,
-                  mangaStatus: item.status || 'unknown',
+                  mangaStatus: item.status || 'Неизвестно',
                   tags: item.tags,
                   source: sourceName,
                   sourceUrl: item.sourceUrl,
@@ -4469,7 +4469,7 @@ app.post('/api/manga-hub/scan-now',async(_req,res)=>{
       const exists=await pool.query('SELECT 1 FROM public.manga_hub_queue WHERE fingerprint=$1',[fp]);
       await pool.query(`INSERT INTO public.manga_hub_queue(fingerprint,title,author,cover,description,tags,source_name,source_url,chapter,chapter_number,chapter_url,total_chapters,manga_status)
       VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)
-      ON CONFLICT(fingerprint) DO UPDATE SET title=EXCLUDED.title,author=COALESCE(NULLIF(EXCLUDED.author,''),manga_hub_queue.author),cover=COALESCE(NULLIF(EXCLUDED.cover,''),manga_hub_queue.cover),description=COALESCE(NULLIF(EXCLUDED.description,''),manga_hub_queue.description),tags=CASE WHEN jsonb_array_length(EXCLUDED.tags)>0 THEN EXCLUDED.tags ELSE manga_hub_queue.tags END,last_seen_at=NOW(),chapter=EXCLUDED.chapter,chapter_number=EXCLUDED.chapter_number,chapter_url=EXCLUDED.chapter_url,total_chapters=GREATEST(manga_hub_queue.total_chapters,EXCLUDED.total_chapters),manga_status=CASE WHEN EXCLUDED.manga_status<>'unknown' THEN EXCLUDED.manga_status ELSE manga_hub_queue.manga_status END`,
+      ON CONFLICT(fingerprint) DO UPDATE SET title=EXCLUDED.title,author=COALESCE(NULLIF(EXCLUDED.author,''),manga_hub_queue.author),cover=COALESCE(NULLIF(EXCLUDED.cover,''),manga_hub_queue.cover),description=COALESCE(NULLIF(EXCLUDED.description,''),manga_hub_queue.description),tags=CASE WHEN jsonb_array_length(EXCLUDED.tags)>0 THEN EXCLUDED.tags ELSE manga_hub_queue.tags END,last_seen_at=NOW(),chapter=EXCLUDED.chapter,chapter_number=EXCLUDED.chapter_number,chapter_url=EXCLUDED.chapter_url,total_chapters=GREATEST(manga_hub_queue.total_chapters,EXCLUDED.total_chapters),manga_status=CASE WHEN EXCLUDED.manga_status<>'Неизвестно' THEN EXCLUDED.manga_status ELSE manga_hub_queue.manga_status END`,
       [fp,x.title||'Без названия',x.author||'',x.cover||'',x.description||'',JSON.stringify(x.tags||[]),x.source||'',x.sourceUrl||'',x.chapter||'',x.chapterNumber??null,x.chapterUrl||'',x.totalChapters||0,x.mangaStatus||'unknown']);
       saved++;
       if (exists.rowCount) refreshed++; else inserted++;
@@ -4558,10 +4558,10 @@ async function mangaHubBackgroundTick() {
            chapter_number=EXCLUDED.chapter_number,
            chapter_url=EXCLUDED.chapter_url,
            total_chapters=GREATEST(manga_hub_queue.total_chapters,EXCLUDED.total_chapters),
-           manga_status=CASE WHEN EXCLUDED.manga_status<>'unknown' THEN EXCLUDED.manga_status ELSE manga_hub_queue.manga_status END`,
+           manga_status=CASE WHEN EXCLUDED.manga_status<>'Неизвестно' THEN EXCLUDED.manga_status ELSE manga_hub_queue.manga_status END`,
         [fp,item.title || 'Без названия',item.author || '',item.cover || '',item.description || '',
           JSON.stringify(item.tags || []),item.source || '',item.sourceUrl || '',item.chapter || '',
-          item.chapterNumber ?? null,item.chapterUrl || '',item.totalChapters || 0,item.status || 'unknown']
+          item.chapterNumber ?? null,item.chapterUrl || '',item.totalChapters || 0,item.status || 'Неизвестно']
       );
     }
     for (const source of due.rows) {
