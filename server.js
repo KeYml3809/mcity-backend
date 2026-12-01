@@ -2395,6 +2395,48 @@ app.post('/api/db/query', async (req, res) => {
   }
 });
 
+// --- Жёсткая проверка русского перевода для манги и глав ---
+function mcityHasRussianLetters(str) {
+  return /[а-яА-ЯёЁ]/.test(String(str || ''));
+}
+
+function mcityHasUkrainianOnlyLetters(str) {
+  const s = String(str || '');
+  return /[іїєґІЇЄҐ]/.test(s) && !/[ыэъёЫЭЪЁ]/.test(s);
+}
+
+function mcityHasNonRussianLangTag(str) {
+  return /(?:\(|\[)\s*(?:EN|ENG|ENGLISH|UK|UA|JP|JA|KO|KR|ZH|CN|ES|FR|DE|PT|IT|PL|ID|VI|TH|TR|AR|RAW)\s*(?:\)|\])/i.test(String(str || ''));
+}
+
+function mcityIsRussianChapter(chap) {
+  if (!chap) return false;
+  const rawLang = String(chap.lang || chap.translatedLanguage || chap.language || '').trim().toLowerCase();
+  if (rawLang && rawLang !== 'ru' && !rawLang.startsWith('ru-')) return false;
+  const title = String(chap.title || chap.chapter || '').trim();
+  if (!title) return true;
+  if (mcityHasNonRussianLangTag(title)) return false;
+  if (mcityHasUkrainianOnlyLetters(title)) return false;
+  if (/^\s*(?:ch(?:apter|\.)?|vol(?:ume|\.)?|ep(?:isode|\.)?)\s*\d/i.test(title) && !mcityHasRussianLetters(title)) return false;
+  if (!mcityHasRussianLetters(title) && /[a-zA-Z\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/.test(title)) return false;
+  return true;
+}
+
+function mcityIsRussianManga(manga, ruChaptersCount = 0) {
+  if (!manga) return false;
+  const rawLang = String(manga.lang || manga.language || '').trim().toLowerCase();
+  if (rawLang && rawLang !== 'ru' && !rawLang.startsWith('ru-')) return false;
+  const title = String(manga.title || '').trim();
+  const desc = String(manga.description || '').trim();
+  if (!title) return false;
+  if (mcityHasNonRussianLangTag(title)) return false;
+  if (mcityHasUkrainianOnlyLetters(title)) return false;
+  if (mcityHasRussianLetters(title)) return true;
+  // Если название написано латиницей, разрешаем только если есть русское описание И русские главы
+  if (ruChaptersCount > 0 && mcityHasRussianLetters(desc) && !mcityHasUkrainianOnlyLetters(desc)) return true;
+  return false;
+}
+
 async function ensureVkMangaAndChaptersSchema() {
   try {
     await pool.query(` CREATE TABLE IF NOT EXISTS public.mangas ( id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT DEFAULT '', cover TEXT DEFAULT '', description TEXT DEFAULT '', status TEXT DEFAULT 'Онгоинг', media_type TEXT DEFAULT 'Манхва', release_year TEXT DEFAULT '', genres TEXT[] DEFAULT '{}'::text[], is_hidden BOOLEAN DEFAULT FALSE, tags TEXT[] DEFAULT '{}'::text[], chapters_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW() ) `);
@@ -5106,6 +5148,9 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
   }
 
   const title = mangaHubNormalizeText(parsedMeta?.title || item?.title) || 'Без названия';
+  if (parsedMeta && !mcityIsRussianManga({ title, description: parsedMeta.description }, 0)) {
+    throw new Error(`Тайтл «${title}» пропущен: разрешён только русский перевод`);
+  }
   const coverRaw = parsedMeta?.cover || mangaHubSafeAssetUrl(item?.cover || '', sourceUrl);
   const mangaStatus = mangaHubNormalizeText(parsedMeta?.status || item?.mangaStatus || item?.status) || 'Онгоинг';
   const totalChapters = Math.max(
@@ -5416,6 +5461,10 @@ async function mangaHubRunSingleDownloadJob(job) {
 
       prevChapterUrl = targetChap.chapterUrl;
       const chTitle = targetChap.chapter || `Глава ${expectedNum}`;
+      if (!mcityIsRussianChapter({ title: chTitle, lang: targetChap.lang })) {
+        skippedCount++;
+        continue;
+      }
 
       await pool.query(
         `UPDATE public.manga_hub_download_jobs
@@ -5768,7 +5817,7 @@ app.get('/api/manga-hub/catalog', async (req, res) => {
     liveItems.forEach(pushItem);
     dbCat.rows.forEach(pushItem);
 
-    let items = Array.from(mergedMap.values());
+    let items = Array.from(mergedMap.values()).filter(it => mcityIsRussianManga({ title: it.title, description: it.description }, it.localChaptersCount || 0));
     if (query) {
       const qk = mangaHubNormalizeKey(query);
       items = items.filter(it => mangaHubNormalizeKey(it.title).includes(qk));
@@ -6094,6 +6143,78 @@ setTimeout(() => {
     }, 25_000);
   }
 }, 5_000);
+
+// --- Полная очистка БД и Supabase от манги и глав с не-русским переводом ---
+app.post('/api/admin/cleanup-non-russian', async (_req, res) => {
+  try {
+    await ensureVkMangaAndChaptersSchema();
+    const { rows: allChapters } = await pool.query('SELECT id, manga_id, chapter_number, title FROM public.chapters');
+    const nonRuChapterIds = [];
+    const nonRuChapterRefs = [];
+    const ruCountByManga = new Map();
+
+    for (const ch of allChapters) {
+      if (!mcityIsRussianChapter(ch)) {
+        nonRuChapterIds.push(ch.id);
+        nonRuChapterRefs.push({ manga_id: String(ch.manga_id), chapter_number: Number(ch.chapter_number) });
+      } else {
+        const mid = String(ch.manga_id);
+        ruCountByManga.set(mid, (ruCountByManga.get(mid) || 0) + 1);
+      }
+    }
+
+    if (nonRuChapterIds.length > 0) {
+      await pool.query('DELETE FROM public.chapters WHERE id = ANY($1::bigint[])', [nonRuChapterIds]);
+      if (SUPABASE_GATEWAY_URL && SUPABASE_GATEWAY_KEY) {
+        const headers = { apikey: SUPABASE_GATEWAY_KEY, Authorization: `Bearer ${SUPABASE_GATEWAY_KEY}` };
+        for (const ref of nonRuChapterRefs) {
+          await fetch(
+            `${SUPABASE_GATEWAY_URL}/rest/v1/chapters?manga_id=eq.${encodeURIComponent(ref.manga_id)}&chapter_number=eq.${encodeURIComponent(String(ref.chapter_number))}`,
+            { method: 'DELETE', headers }
+          ).catch(() => {});
+        }
+      }
+    }
+
+    const { rows: allMangas } = await pool.query('SELECT id, title, description FROM public.mangas');
+    const nonRuMangaIds = [];
+    const deletedMangaTitles = [];
+
+    for (const m of allMangas) {
+      const mid = String(m.id);
+      const ruChCount = ruCountByManga.get(mid) || 0;
+      if (!mcityIsRussianManga(m, ruChCount)) {
+        nonRuMangaIds.push(mid);
+        deletedMangaTitles.push(m.title || mid);
+      } else {
+        await pool.query('UPDATE public.mangas SET chapters_count = $2 WHERE id = $1', [mid, ruChCount]).catch(() => {});
+      }
+    }
+
+    if (nonRuMangaIds.length > 0) {
+      await pool.query('DELETE FROM public.chapters WHERE manga_id = ANY($1::text[])', [nonRuMangaIds]).catch(() => {});
+      await pool.query('DELETE FROM public.mangas WHERE id = ANY($1::text[])', [nonRuMangaIds]);
+      await pool.query('DELETE FROM public.manga_hub_tracked WHERE manga_id = ANY($1::text[])', [nonRuMangaIds]).catch(() => {});
+      if (SUPABASE_GATEWAY_URL && SUPABASE_GATEWAY_KEY) {
+        const headers = { apikey: SUPABASE_GATEWAY_KEY, Authorization: `Bearer ${SUPABASE_GATEWAY_KEY}` };
+        for (const mid of nonRuMangaIds) {
+          await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters?manga_id=eq.${encodeURIComponent(mid)}`, { method: 'DELETE', headers }).catch(() => {});
+          await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?id=eq.${encodeURIComponent(mid)}`, { method: 'DELETE', headers }).catch(() => {});
+        }
+      }
+    }
+
+    return res.json({
+      success: true,
+      deletedChapters: nonRuChapterIds.length,
+      deletedMangas: nonRuMangaIds.length,
+      deletedMangaTitles: deletedMangaTitles.slice(0, 50),
+    });
+  } catch (err) {
+    console.error('POST /api/admin/cleanup-non-russian:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка очистки не-русского контента' });
+  }
+});
 
 // --- JSON 404 для всех неизвестных /api/* маршрутов ---
 app.use('/api', (_req, res) => {
