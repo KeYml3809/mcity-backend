@@ -4270,7 +4270,8 @@ app.post('/api/manga-hub/scan', async (req, res) => {
     const sources = Array.isArray(req.body?.sources) ? req.body.sources : [];
     if (!sources.length) return res.status(400).json({ success: false, error: 'Не переданы источники для проверки' });
     const result = await mangaHubScanSources(sources, { maxDetails: 5 });
-    return res.json({ success: true, ...result });
+    const queueStats = await persistMangaHubScanItems(result.items);
+    return res.json({ success: true, ...result, queue: queueStats });
   } catch (err) {
     const status = /уже выполняется/i.test(err.message || '') ? 409 : 500;
     return res.status(status).json({ success: false, error: err.message || 'Ошибка сканирования Manga Hub' });
@@ -4323,6 +4324,154 @@ app.get('/api/manga-hub/status', (_req, res) => res.json({
   lastScanAt: mangaHubLastScanAt,
   lastSummary: mangaHubLastScanSummary,
 }));
+
+
+// ============================================================================
+// MANGA HUB: ПОСТОЯННАЯ ОЧЕРЕДЬ ОБНАРУЖЕННЫХ ТАЙТЛОВ И ГЛАВ (МЕТАДАННЫЕ/ССЫЛКИ)
+// Контент глав не копируется. В очередь попадают только метаданные и URL источника.
+// ============================================================================
+let mangaHubQueueTableReady = false;
+async function ensureMangaHubQueueTable() {
+  if (mangaHubQueueTableReady) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS public.manga_hub_queue (
+      fingerprint TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      normalized_title TEXT NOT NULL DEFAULT '',
+      chapter TEXT NOT NULL DEFAULT '',
+      chapter_number NUMERIC,
+      source_name TEXT NOT NULL DEFAULT '',
+      source_url TEXT NOT NULL,
+      chapter_url TEXT NOT NULL DEFAULT '',
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      priority INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'pending',
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_manga_hub_queue_status_priority ON public.manga_hub_queue (status, priority DESC, last_seen_at DESC)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_manga_hub_queue_title ON public.manga_hub_queue (normalized_title)`);
+  mangaHubQueueTableReady = true;
+}
+
+async function persistMangaHubScanItems(items) {
+  await ensureMangaHubQueueTable();
+  let inserted = 0;
+  let refreshed = 0;
+  for (const item of (Array.isArray(items) ? items : [])) {
+    const title = mangaHubNormalizeText(item.title).slice(0, 500);
+    const sourceUrl = mangaHubSafeUrl(item.sourceUrl || item.url);
+    if (!title || !sourceUrl) continue;
+    const chapterUrl = item.chapterUrl ? mangaHubSafeUrl(item.chapterUrl, sourceUrl) : '';
+    const chapter = mangaHubNormalizeText(item.chapter).slice(0, 500);
+    const normalizedTitle = mangaHubNormalizeKey(title);
+    const fingerprint = String(item.fingerprint || `${sourceUrl}|${item.chapterNumber ?? chapter ?? 'title'}`).slice(0, 1200);
+    const metadata = {
+      title,
+      author: mangaHubNormalizeText(item.author).slice(0, 300),
+      cover: item.cover || '',
+      description: mangaHubNormalizeText(item.description).slice(0, 5000),
+      tags: Array.isArray(item.tags) ? item.tags.slice(0, 30) : [],
+      source: mangaHubNormalizeText(item.source).slice(0, 200),
+      sourceUrl,
+      chapter,
+      chapterNumber: Number.isFinite(Number(item.chapterNumber)) ? Number(item.chapterNumber) : null,
+      chapterUrl: chapterUrl || '',
+      detectedAt: item.detectedAt || new Date().toISOString(),
+    };
+    const result = await pool.query(`
+      INSERT INTO public.manga_hub_queue
+        (fingerprint, title, normalized_title, chapter, chapter_number, source_name, source_url, chapter_url, metadata)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+      ON CONFLICT (fingerprint) DO UPDATE SET
+        title = EXCLUDED.title,
+        normalized_title = EXCLUDED.normalized_title,
+        chapter = EXCLUDED.chapter,
+        chapter_number = EXCLUDED.chapter_number,
+        source_name = EXCLUDED.source_name,
+        source_url = EXCLUDED.source_url,
+        chapter_url = EXCLUDED.chapter_url,
+        metadata = EXCLUDED.metadata,
+        last_seen_at = NOW(),
+        updated_at = NOW()
+      RETURNING (xmax = 0) AS was_inserted
+    `, [
+      fingerprint, title, normalizedTitle, chapter,
+      metadata.chapterNumber, metadata.source, sourceUrl, chapterUrl || '', JSON.stringify(metadata),
+    ]);
+    if (result.rows[0]?.was_inserted) inserted++;
+    else refreshed++;
+  }
+  return { inserted, refreshed };
+}
+
+app.get('/api/manga-hub/queue', async (req, res) => {
+  try {
+    await ensureMangaHubQueueTable();
+    const status = String(req.query.status || '').trim().toLowerCase();
+    const allowed = new Set(['pending', 'selected', 'processing', 'done', 'skipped', 'error']);
+    const limit = Math.max(1, Math.min(300, Number(req.query.limit) || 100));
+    const params = [];
+    let where = '';
+    if (status && allowed.has(status)) {
+      params.push(status);
+      where = 'WHERE status = $1';
+    }
+    params.push(limit);
+    const { rows } = await pool.query(`
+      SELECT fingerprint, title, chapter, chapter_number, source_name, source_url, chapter_url,
+             metadata, priority, status, attempts, last_error, first_seen_at, last_seen_at, updated_at
+      FROM public.manga_hub_queue ${where}
+      ORDER BY priority DESC, last_seen_at DESC
+      LIMIT ${params.length}
+    `, params);
+    return res.json({ success: true, items: rows, count: rows.length });
+  } catch (err) {
+    console.error('GET /api/manga-hub/queue:', err);
+    return res.status(500).json({ success: false, error: 'Не удалось загрузить постоянную очередь Manga Hub' });
+  }
+});
+
+app.patch('/api/manga-hub/queue/:fingerprint/priority', async (req, res) => {
+  try {
+    await ensureMangaHubQueueTable();
+    const fingerprint = String(req.params.fingerprint || '');
+    const priority = Math.max(-1000, Math.min(1000, Math.floor(Number(req.body?.priority) || 0)));
+    const { rows } = await pool.query(
+      'UPDATE public.manga_hub_queue SET priority = $1, updated_at = NOW() WHERE fingerprint = $2 RETURNING fingerprint, title, priority, status',
+      [priority, fingerprint]
+    );
+    if (!rows[0]) return res.status(404).json({ success: false, error: 'Элемент очереди не найден' });
+    return res.json({ success: true, item: rows[0] });
+  } catch (err) {
+    console.error('PATCH /api/manga-hub/queue/:fingerprint/priority:', err);
+    return res.status(500).json({ success: false, error: 'Не удалось изменить приоритет' });
+  }
+});
+
+app.patch('/api/manga-hub/queue/:fingerprint/status', async (req, res) => {
+  try {
+    await ensureMangaHubQueueTable();
+    const fingerprint = String(req.params.fingerprint || '');
+    const status = String(req.body?.status || '').trim().toLowerCase();
+    const allowed = new Set(['pending', 'selected', 'done', 'skipped', 'error']);
+    if (!allowed.has(status)) return res.status(400).json({ success: false, error: 'Недопустимый статус очереди' });
+    const { rows } = await pool.query(
+      'UPDATE public.manga_hub_queue SET status = $1, updated_at = NOW(), last_error = CASE WHEN $1 = \'error\' THEN last_error ELSE \'\' END WHERE fingerprint = $2 RETURNING fingerprint, title, priority, status',
+      [status, fingerprint]
+    );
+    if (!rows[0]) return res.status(404).json({ success: false, error: 'Элемент очереди не найден' });
+    return res.json({ success: true, item: rows[0] });
+  } catch (err) {
+    console.error('PATCH /api/manga-hub/queue/:fingerprint/status:', err);
+    return res.status(500).json({ success: false, error: 'Не удалось изменить статус' });
+  }
+});
+
 
 // --- JSON 404 для всех неизвестных /api/* маршрутов ---
 app.use('/api', (_req, res) => {
