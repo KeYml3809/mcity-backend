@@ -4150,7 +4150,8 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     const label = mangaHubNormalizeText($(el).text());
     const href = mangaHubSafeUrl($(el).attr('href'), pageUrl);
     if (!href || !mangaHubLooksLikeChapter(label, href)) return;
-    const labelNumber = label.match(/(?:глава|том|chapter|chap\.?|ch\.?|episode|эпизод)[\s_\-/№#]*(\d+(?:[.,]\d+)?)/i);
+    const labelNumber = label.match(/(?:глава|chapter|chap\.?|ch\.?|episode|эпизод)[\s_\-/№#]*(\d+(?:[.,]\d+)?)/i)
+      || label.match(/том[\s_№#]*(\d+(?:[.,]\d+)?)/i);
     const slugNumber = href.match(/(?:chapter|chap|episode)[-_](\d+(?:[.,]\d+)?)(?:[/?#-]|$)/i);
     const firstChapter = /(?:с|читать)\s+первой\s+глав/i.test(label);
     const chapterNumber = labelNumber ? Number(labelNumber[1].replace(',', '.'))
@@ -4169,7 +4170,8 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
   const status = /заверш[её]н|completed|finished|полностью заверш/i.test(statusText) ? 'Завершён'
     : /онгоинг|продолжается|ongoing|выпускается|в процессе/i.test(statusText) ? 'Онгоинг' : 'Неизвестно';
   const totalMatch = statusText.match(/(\d{1,5})\s*(?:глав(?:а|ы)?|chapters?)/i);
-  const totalChapters = totalMatch ? Number(totalMatch[1]) : chapters.length;
+  const highestChapter = chapters.reduce((max,ch) => ch.chapterNumber == null ? max : Math.max(max,ch.chapterNumber), 0);
+  const totalChapters = totalMatch ? Number(totalMatch[1]) : Math.max(chapters.length, Math.ceil(highestChapter));
   return {
     title,
     totalChapters,
