@@ -2454,7 +2454,13 @@ app.post('/api/db/query', async (req, res) => {
 
 async function ensureVkMangaAndChaptersSchema() {
   try {
-    await pool.query(` CREATE TABLE IF NOT EXISTS public.mangas ( id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT DEFAULT '', cover TEXT DEFAULT '', description TEXT DEFAULT '', is_hidden BOOLEAN DEFAULT FALSE, tags JSONB DEFAULT '[]'::jsonb, chapters_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW() ) `);
+    await pool.query(` CREATE TABLE IF NOT EXISTS public.mangas ( id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT DEFAULT '', cover TEXT DEFAULT '', description TEXT DEFAULT '', status TEXT DEFAULT 'Онгоинг', is_hidden BOOLEAN DEFAULT FALSE, tags TEXT[] DEFAULT '{}'::text[], chapters_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW() ) `);
+    await pool.query(`ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'Онгоинг'`).catch(() => {});
+    await pool.query(`ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT '{}'::text[]`).catch(() => {});
+    const mangaTagsType = await pool.query(`SELECT udt_name FROM information_schema.columns WHERE table_schema='public' AND table_name='mangas' AND column_name='tags'`);
+    if (mangaTagsType.rows[0]?.udt_name === '_jsonb') {
+      await pool.query(`ALTER TABLE public.mangas ALTER COLUMN tags TYPE TEXT[] USING ARRAY(SELECT jsonb_array_elements_text(COALESCE(tags,'[]'::jsonb)))`);
+    }
     await pool.query(` CREATE TABLE IF NOT EXISTS public.chapters ( id BIGSERIAL PRIMARY KEY, manga_id TEXT NOT NULL, chapter_number INTEGER NOT NULL, title TEXT NOT NULL, pages JSONB DEFAULT '[]'::jsonb, source_library TEXT DEFAULT 'VK Article', created_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE (manga_id, chapter_number) ) `);
     await pool.query(`ALTER TABLE public.chapters ADD COLUMN IF NOT EXISTS source_library TEXT DEFAULT 'VK Article'`).catch(() => {});
   } catch (err) {
@@ -4078,6 +4084,15 @@ function mangaHubSafeUrl(raw, base) {
   } catch (_) { return null; }
 }
 
+function mangaHubSafeAssetUrl(raw, base) {
+  try {
+    const u = new URL(String(raw || ''), base || undefined);
+    if (!['https:', 'http:'].includes(u.protocol)) return '';
+    if (u.username || u.password) return '';
+    return u.toString();
+  } catch (_) { return ''; }
+}
+
 function mangaHubNormalizeText(value) {
   return String(value || '').replace(/\s+/g, ' ').trim();
 }
@@ -4135,7 +4150,7 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
   if (!title || title.length < 2) return null;
   const description = mangaHubNormalizeText($('[class*="description"], [class*="synopsis"], [itemprop="description"]').first().text() || $('meta[property="og:description"]').attr('content') || '');
   const coverRaw = $('meta[property="og:image"]').attr('content') || $('[class*="cover"] img, [class*="poster"] img').first().attr('data-src') || $('[class*="cover"] img, [class*="poster"] img').first().attr('src') || '';
-  const cover = coverRaw ? mangaHubSafeUrl(coverRaw, pageUrl) : '';
+  const cover = coverRaw ? mangaHubSafeAssetUrl(coverRaw, pageUrl) : '';
   const author = mangaHubNormalizeText($('[class*="author"], [itemprop="author"]').first().text()) || '';
   const tags = [];
   $('[class*="genre"] a, [class*="tag"] a, a[href*="genre"], a[href*="tag"]').each((_, el) => {
@@ -4143,19 +4158,43 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     if (tag && tag.length <= 40 && !tags.includes(tag) && tags.length < 20) tags.push(tag);
   });
   const chapterMap = new Map();
+  const heading = mangaHubNormalizeText($('h1').first().text());
+  const chapterContext = mangaHubNormalizeText($('body').text()).slice(0, 1800);
+  const headingNumber = heading.match(/(?:глава|chapter|chap\.?|ch\.?|episode|эпизод)\s*[-№#:]?\s*(\d+(?:[.,]\d+)?)/i)
+    || heading.match(/том\s*(\d+(?:[.,]\d+)?)/i)
+    || chapterContext.match(/том\s*\d+\s*[.·-]?\s*глава\s*(\d+(?:[.,]\d+)?)/i)
+    || chapterContext.match(/(?:глава|chapter)\s*[-№#:]?\s*(\d+(?:[.,]\d+)?)/i);
+  if (headingNumber) chapterMap.set(`current:${pageUrl}`, { chapter: heading, chapterNumber: Number(headingNumber[1].replace(',', '.')), chapterUrl: pageUrl });
   $('a[href]').each((_, el) => {
     const label = mangaHubNormalizeText($(el).text());
     const href = mangaHubSafeUrl($(el).attr('href'), pageUrl);
     if (!href || !mangaHubLooksLikeChapter(label, href)) return;
-    const numberMatch = `${label} ${href}`.match(/(?:глава|том|chapter|chap\.?|ch\.?|episode|эпизод)[\s_\-/№#:]*(\d+(?:[.,]\d+)?)/i);
-    const chapterNumber = numberMatch ? Number(numberMatch[1].replace(',', '.')) : null;
+    const labelNumber = label.match(/(?:глава|chapter|chap\.?|ch\.?|episode|эпизод)[\s_\-/№#]*(\d+(?:[.,]\d+)?)/i)
+      || label.match(/том[\s_№#]*(\d+(?:[.,]\d+)?)/i);
+    const slugNumber = href.match(/(?:chapter|chap|episode)[-_](\d+(?:[.,]\d+)?)(?:[/?#-]|$)/i);
+    const firstChapter = /(?:с|читать)\s+первой\s+глав/i.test(label);
+    const chapterNumber = labelNumber ? Number(labelNumber[1].replace(',', '.'))
+      : (slugNumber ? Number(slugNumber[1].replace(',', '.')) : null);
     const chapterTitle = label || (chapterNumber !== null ? `Глава ${chapterNumber}` : 'Новая глава');
     const key = chapterNumber !== null ? `n:${chapterNumber}` : href;
     if (!chapterMap.has(key)) chapterMap.set(key, { chapter: chapterTitle, chapterNumber, chapterUrl: href });
   });
-  const chapters = Array.from(chapterMap.values()).slice(0, 150);
+  const chapters = Array.from(chapterMap.values()).sort((a,b) => {
+    if (a.chapterNumber == null && b.chapterNumber == null) return a.chapter.localeCompare(b.chapter, 'ru');
+    if (a.chapterNumber == null) return 1;
+    if (b.chapterNumber == null) return -1;
+    return a.chapterNumber - b.chapterNumber;
+  }).slice(0, 500);
+  const statusText = mangaHubNormalizeText($('body').text());
+  const status = /заверш[её]н|completed|finished|полностью заверш/i.test(statusText) ? 'Завершён'
+    : /онгоинг|продолжается|ongoing|выпускается|в процессе/i.test(statusText) ? 'Онгоинг' : 'Неизвестно';
+  const totalMatch = statusText.match(/(\d{1,5})\s*(?:глав(?:а|ы)?|chapters?)/i);
+  const highestChapter = chapters.reduce((max,ch) => ch.chapterNumber == null ? max : Math.max(max,ch.chapterNumber), 0);
+  const totalChapters = totalMatch ? Number(totalMatch[1]) : (highestChapter > 0 ? Math.max(chapters.length, Math.ceil(highestChapter)) : (chapters.length > 1 ? chapters.length : 0));
   return {
     title,
+    totalChapters,
+    status,
     author,
     cover: cover || '',
     description,
@@ -4165,6 +4204,44 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     url: pageUrl,
     chapters,
   };
+}
+
+async function mangaHubExpandChapterList(item, options = {}) {
+  if (!item) return item;
+  if (!Array.isArray(item.chapters)) item.chapters = [];
+  const host = (() => { try { return new URL(item.sourceUrl).hostname; } catch (_) { return ''; } })();
+  if (!host.includes('yamiko') && !host.includes('mangashi') && !host.includes('mangahub')) return item;
+  const knownTotal = Number(item.totalChapters) || 0;
+  const target = Math.min(1000, knownTotal > 0 ? Math.max(item.chapters.length, knownTotal) : 500);
+  const maxPages = Math.max(1, Math.min(400, Number(options.maxChapterPages) || 80));
+  const byUrl = new Map(item.chapters.filter(x => x.chapterUrl).map(x => [x.chapterUrl, x]));
+  const visited = new Set();
+  const pending = Array.from(byUrl.keys());
+  let pagesRead = 0;
+  while (pending.length && pagesRead < maxPages && byUrl.size < target) {
+    const url = pending.shift();
+    if (!url || visited.has(url)) continue;
+    visited.add(url);
+    try {
+      const page = await mangaHubFetchHtml(url);
+      const nearby = mangaHubExtractMangaFromPage(page.html, page.url, item.source);
+      pagesRead++;
+      for (const chapter of (nearby?.chapters || [])) {
+        if (!chapter.chapterUrl) continue;
+        const prior = byUrl.get(chapter.chapterUrl);
+        if (!prior || (prior.chapterNumber == null && chapter.chapterNumber != null)) byUrl.set(chapter.chapterUrl, chapter);
+        if (!prior && !visited.has(chapter.chapterUrl)) pending.push(chapter.chapterUrl);
+      }
+    } catch (_) {}
+    if (pending.length && byUrl.size < target) await new Promise(resolve => setTimeout(resolve, 180));
+  }
+  item.chapters = Array.from(byUrl.values()).sort((a,b) => {
+    if (a.chapterNumber == null && b.chapterNumber == null) return a.chapter.localeCompare(b.chapter, 'ru');
+    if (a.chapterNumber == null) return 1;
+    if (b.chapterNumber == null) return -1;
+    return a.chapterNumber - b.chapterNumber;
+  });
+  return item;
 }
 
 function mangaHubCandidateLinks(html, pageUrl, query = '') {
@@ -4183,6 +4260,7 @@ function mangaHubCandidateLinks(html, pageUrl, query = '') {
     }
     const path = new URL(href).pathname;
     if (path === '/' || /\.(?:jpg|jpeg|png|webp|gif|svg|css|js)$/i.test(path)) return;
+    if (new URL(pageUrl).hostname.includes('mangahub') && !/^\/title\//i.test(path)) return;
     if (!found.has(href)) found.set(href, label);
   });
   return Array.from(found, ([url, label]) => ({ url, label })).slice(0, 20);
@@ -4193,8 +4271,9 @@ async function mangaHubGetSourcePages(source) {
   if (!root) throw new Error('Некорректный URL источника');
   const candidates = [root];
   const host = new URL(root).hostname;
-  if (host.includes('yamiko')) candidates.push(mangaHubSafeUrl('/catalog', root));
-  if (host.includes('mangahub')) candidates.push(mangaHubSafeUrl('/catalog', root));
+  if (host.includes('yamiko')) candidates.push(...['/catalog','/manga','/updates'].map(p => mangaHubSafeUrl(p, root)));
+  if (host.includes('mangahub')) candidates.push(...['/explore','/explore?page=2','/explore?page=3','/updates'].map(p => mangaHubSafeUrl(p, root)));
+  if (host.includes('mangashi')) candidates.push(...['/manga','/catalog','/updates','/popular'].map(p => mangaHubSafeUrl(p, root)));
   return Array.from(new Set(candidates.filter(Boolean)));
 }
 
@@ -4205,7 +4284,7 @@ async function mangaHubScanSources(sources, options = {}) {
   const results = [];
   const errors = [];
   const seenTitles = new Set();
-  const maxDetails = Math.max(1, Math.min(8, Number(options.maxDetails) || 5));
+  const maxDetails = Math.max(1, Math.min(40, Number(options.maxDetails) || 20));
   try {
     for (const source of (Array.isArray(sources) ? sources : []).slice(0, 8)) {
       if (source && source.enabled === false) continue;
@@ -4228,8 +4307,9 @@ async function mangaHubScanSources(sources, options = {}) {
           detailsRead++;
           try {
             const fetched = await mangaHubFetchHtml(candidate.url);
-            const item = mangaHubExtractMangaFromPage(fetched.html, fetched.url, sourceName);
+            let item = mangaHubExtractMangaFromPage(fetched.html, fetched.url, sourceName);
             if (!item) continue;
+            item = await mangaHubExpandChapterList(item, { maxChapterPages: Number(options.maxChapterPages) || 12 });
             const titleKey = mangaHubNormalizeKey(item.title);
             if (titleKey && !seenTitles.has(`${sourceName}:${titleKey}`)) {
               seenTitles.add(`${sourceName}:${titleKey}`);
@@ -4240,6 +4320,8 @@ async function mangaHubScanSources(sources, options = {}) {
                   author: item.author,
                   cover: item.cover,
                   description: item.description,
+                  totalChapters: item.totalChapters || item.chapters.length,
+                  mangaStatus: item.status || 'Неизвестно',
                   tags: item.tags,
                   source: sourceName,
                   sourceUrl: item.sourceUrl,
@@ -4248,7 +4330,7 @@ async function mangaHubScanSources(sources, options = {}) {
                   chapterNumber: ch.chapterNumber,
                   chapterUrl: ch.chapterUrl,
                   status: ch.chapter ? 'new_chapter' : 'title_found',
-                  fingerprint: `${item.sourceUrl}|${ch.chapterNumber ?? ch.chapter ?? 'title'}`,
+                  fingerprint: `${titleKey}|${ch.chapterNumber ?? (mangaHubNormalizeKey(ch.chapter) || 'title')}`,
                   detectedAt: new Date().toISOString(),
                 });
               }
@@ -4262,7 +4344,7 @@ async function mangaHubScanSources(sources, options = {}) {
     mangaHubLastScanSummary = { scannedAt: mangaHubLastScanAt, count: results.length, errors };
     mangaHubScanRunning = false;
   }
-  return { items: results.slice(0, 300), errors, scannedAt: mangaHubLastScanAt };
+  return { items: results.slice(0, 3000), errors, scannedAt: mangaHubLastScanAt };
 }
 
 app.post('/api/manga-hub/scan', async (req, res) => {
@@ -4299,8 +4381,9 @@ app.post('/api/manga-hub/search', async (req, res) => {
             for (const candidate of candidates.slice(0, 6)) {
               try {
                 const detail = await mangaHubFetchHtml(candidate.url);
-                const item = mangaHubExtractMangaFromPage(detail.html, detail.url, mangaHubNormalizeText(source.name) || new URL(sourceUrl).hostname);
+                let item = mangaHubExtractMangaFromPage(detail.html, detail.url, mangaHubNormalizeText(source.name) || new URL(sourceUrl).hostname);
                 if (item && mangaHubNormalizeKey(item.title).includes(mangaHubNormalizeKey(query))) {
+                  item = await mangaHubExpandChapterList(item, { maxChapterPages: 350 });
                   results.push({ ...item, sourceUrl: item.sourceUrl, url: item.sourceUrl });
                 }
               } catch (e) { errors.push(`${source?.name || 'Источник'}: ${e.message || e}`); }
@@ -4323,6 +4406,246 @@ app.get('/api/manga-hub/status', (_req, res) => res.json({
   lastScanAt: mangaHubLastScanAt,
   lastSummary: mangaHubLastScanSummary,
 }));
+
+
+let mangaHubDbInit = null;
+async function ensureMangaHubTables() {
+  if (!mangaHubDbInit) mangaHubDbInit = pool.query(`
+    CREATE TABLE IF NOT EXISTS public.manga_hub_sources (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL UNIQUE,
+      enabled BOOLEAN NOT NULL DEFAULT TRUE, priority INTEGER NOT NULL DEFAULT 50,
+      scan_interval_minutes INTEGER NOT NULL DEFAULT 360,
+      last_scanned_at TIMESTAMPTZ, last_error TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    ALTER TABLE public.manga_hub_sources ADD COLUMN IF NOT EXISTS scan_interval_minutes INTEGER NOT NULL DEFAULT 360;
+    CREATE TABLE IF NOT EXISTS public.manga_hub_queue (
+      fingerprint TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '',
+      cover TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+      tags JSONB NOT NULL DEFAULT '[]'::jsonb, source_name TEXT NOT NULL DEFAULT '',
+      source_url TEXT NOT NULL, chapter TEXT NOT NULL DEFAULT '',
+      chapter_number NUMERIC, chapter_url TEXT NOT NULL DEFAULT '',
+      total_chapters INTEGER NOT NULL DEFAULT 0, manga_status TEXT NOT NULL DEFAULT 'unknown',
+      status TEXT NOT NULL DEFAULT 'waiting', priority INTEGER NOT NULL DEFAULT 0,
+      first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      last_error TEXT
+    );
+    ALTER TABLE public.manga_hub_queue ADD COLUMN IF NOT EXISTS total_chapters INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE public.manga_hub_queue ADD COLUMN IF NOT EXISTS manga_status TEXT NOT NULL DEFAULT 'unknown';
+    CREATE INDEX IF NOT EXISTS manga_hub_queue_status_idx
+      ON public.manga_hub_queue(status, priority DESC, last_seen_at DESC);
+    CREATE TABLE IF NOT EXISTS public.manga_hub_chapter_links (
+      id BIGSERIAL PRIMARY KEY, manga_id TEXT NOT NULL, chapter_key TEXT NOT NULL,
+      chapter_label TEXT NOT NULL DEFAULT '', chapter_number NUMERIC,
+      source_name TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL,
+      chapter_url TEXT NOT NULL, last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE(manga_id, chapter_key, chapter_url)
+    );
+    CREATE INDEX IF NOT EXISTS manga_hub_chapter_links_manga_idx
+      ON public.manga_hub_chapter_links(manga_id, chapter_number);
+  `).catch(e => { mangaHubDbInit = null; throw e; });
+  await mangaHubDbInit;
+}
+function mangaHubSourceId(url) { return 'src_' + crypto.createHash('sha1').update(url).digest('hex').slice(0,16); }
+async function mangaHubSeedDefaultSources() {
+  const defaults = [
+    ['Yamiko','https://yamiko.me/'],['MangaHub','https://mangahub.ru/'],['MangaShi','https://mangashi.org/']
+  ];
+  for (const [name,url] of defaults) {
+    await pool.query(
+      'INSERT INTO public.manga_hub_sources(id,name,url) VALUES($1,$2,$3) ON CONFLICT(url) DO NOTHING',
+      [mangaHubSourceId(url),name,url]
+    );
+  }
+}
+app.get('/api/manga-hub/sources', async (_req,res) => {
+  try {
+    await ensureMangaHubTables();
+    const defaults = [
+      ['Yamiko','https://yamiko.me/'],['MangaHub','https://mangahub.ru/'],['MangaShi','https://mangashi.org/']
+    ];
+    for (const [name,url] of defaults) await pool.query(
+      'INSERT INTO public.manga_hub_sources(id,name,url) VALUES($1,$2,$3) ON CONFLICT(url) DO NOTHING',
+      [mangaHubSourceId(url),name,url]
+    );
+    const q = await pool.query('SELECT * FROM public.manga_hub_sources ORDER BY priority,name');
+    res.json({success:true,sources:q.rows});
+  } catch(e) { console.error(e); res.status(500).json({success:false,error:e.message}); }
+});
+app.put('/api/manga-hub/sources', async (req,res) => {
+  try {
+    await ensureMangaHubTables();
+    const list=Array.isArray(req.body?.sources)?req.body.sources:[];
+    for(const x of list.slice(0,30)){
+      const url=mangaHubSafeUrl(x.url); if(!url) continue;
+      await pool.query('INSERT INTO public.manga_hub_sources(id,name,url,enabled,priority,scan_interval_minutes) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(url) DO UPDATE SET name=EXCLUDED.name,enabled=EXCLUDED.enabled,priority=EXCLUDED.priority,scan_interval_minutes=EXCLUDED.scan_interval_minutes,updated_at=NOW()',
+      [mangaHubSourceId(url),mangaHubNormalizeText(x.name)||new URL(url).hostname,url,x.enabled!==false,Number(x.priority)||50,Math.max(60,Math.min(10080,Number(x.scanIntervalMinutes||x.scan_interval_minutes)||360))]);
+    }
+    const q=await pool.query('SELECT * FROM public.manga_hub_sources ORDER BY priority,name');
+    res.json({success:true,sources:q.rows});
+  } catch(e) { console.error(e); res.status(500).json({success:false,error:e.message}); }
+});
+app.get('/api/manga-hub/queue', async(req,res)=>{
+  try{await ensureMangaHubTables();const q=await pool.query("SELECT * FROM public.manga_hub_queue ORDER BY priority DESC,last_seen_at DESC LIMIT $1",[Math.min(500,Math.max(1,Number(req.query.limit)||250))]);res.json({success:true,items:q.rows,queue:q.rows});}
+  catch(e){console.error(e);res.status(500).json({success:false,error:e.message});}
+});
+app.get('/api/manga-hub/overview',async(_req,res)=>{
+  try{await ensureMangaHubTables();const q=await pool.query("SELECT COUNT(*)::int total,COUNT(*) FILTER(WHERE status='waiting')::int waiting,COUNT(*) FILTER(WHERE status='error')::int errors,MAX(last_seen_at) last_scan_at FROM public.manga_hub_queue");res.json({success:true,totals:q.rows[0],lastScanAt:q.rows[0]?.last_scan_at||null});}
+  catch(e){console.error(e);res.status(500).json({success:false,error:e.message});}
+});
+app.post('/api/manga-hub/scan-now',async(_req,res)=>{
+  try{
+    await ensureMangaHubTables();
+    await mangaHubSeedDefaultSources();
+    const q=await pool.query("SELECT * FROM public.manga_hub_sources WHERE enabled=TRUE ORDER BY priority LIMIT 8");
+    if(!q.rows.length)return res.status(400).json({success:false,error:'Нет включённых источников'});
+    const result=await mangaHubScanSources(q.rows,{maxDetails:30});
+    let saved=0, inserted=0, refreshed=0;
+    for(const x of result.items||[]){
+      const fp=String(x.fingerprint||[x.sourceUrl,x.chapterNumber??x.chapter??'title'].join('|'));
+      const exists=await pool.query('SELECT 1 FROM public.manga_hub_queue WHERE fingerprint=$1',[fp]);
+      await pool.query(`INSERT INTO public.manga_hub_queue(fingerprint,title,author,cover,description,tags,source_name,source_url,chapter,chapter_number,chapter_url,total_chapters,manga_status)
+      VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)
+      ON CONFLICT(fingerprint) DO UPDATE SET title=EXCLUDED.title,author=COALESCE(NULLIF(EXCLUDED.author,''),manga_hub_queue.author),cover=COALESCE(NULLIF(EXCLUDED.cover,''),manga_hub_queue.cover),description=COALESCE(NULLIF(EXCLUDED.description,''),manga_hub_queue.description),tags=CASE WHEN jsonb_array_length(EXCLUDED.tags)>0 THEN EXCLUDED.tags ELSE manga_hub_queue.tags END,last_seen_at=NOW(),chapter=EXCLUDED.chapter,chapter_number=EXCLUDED.chapter_number,chapter_url=EXCLUDED.chapter_url,total_chapters=GREATEST(manga_hub_queue.total_chapters,EXCLUDED.total_chapters),manga_status=CASE WHEN EXCLUDED.manga_status<>'Неизвестно' THEN EXCLUDED.manga_status ELSE manga_hub_queue.manga_status END`,
+      [fp,x.title||'Без названия',x.author||'',x.cover||'',x.description||'',JSON.stringify(x.tags||[]),x.source||'',x.sourceUrl||'',x.chapter||'',x.chapterNumber??null,x.chapterUrl||'',x.totalChapters||0,x.mangaStatus||'Неизвестно']);
+      saved++;
+      if (exists.rowCount) refreshed++; else inserted++;
+    }
+    await pool.query('UPDATE public.manga_hub_sources SET last_scanned_at=NOW(),last_error=NULL WHERE enabled=TRUE');
+    res.json({success:true,saved,queue:{inserted,refreshed,total:saved},errors:result.errors||[],scannedAt:new Date().toISOString()});
+  }catch(e){console.error('Manga Hub scan:',e);res.status(500).json({success:false,error:e.message||'Ошибка сканирования'});}
+});
+app.patch('/api/manga-hub/queue/priority',async(req,res)=>{
+  try{await ensureMangaHubTables();const q=await pool.query('UPDATE public.manga_hub_queue SET priority=$1 WHERE fingerprint=$2 RETURNING *',[Math.max(-1000,Math.min(1000,Number(req.body?.priority)||0)),String(req.body?.fingerprint||'')]);if(!q.rowCount)return res.status(404).json({success:false,error:'Запись не найдена'});res.json({success:true,item:q.rows[0]});}
+  catch(e){console.error(e);res.status(500).json({success:false,error:e.message});}
+});
+app.post('/api/manga-hub/import-selected',async(req,res)=>{
+  try{
+    await ensureMangaHubTables();
+    await ensureVkMangaAndChaptersSchema();
+    const fps=Array.isArray(req.body?.fingerprints)?req.body.fingerprints.map(String).slice(0,100):[];
+    if(!fps.length)return res.status(400).json({success:false,error:'Не выбраны тайтлы'});
+    const q=await pool.query('SELECT * FROM public.manga_hub_queue WHERE fingerprint=ANY($1::text[])',[fps]);
+    const imported=[],errors=[];
+    for(const x of q.rows){
+      try{
+        const key=mangaHubNormalizeKey(x.title);
+        const existing=await pool.query('SELECT id,title FROM public.mangas WHERE lower(title)=lower($1) LIMIT 1',[x.title]);
+        const id=existing.rows[0]?.id||'mh_'+crypto.createHash('sha1').update(key).digest('hex').slice(0,16);
+        await pool.query(`INSERT INTO public.mangas(id,title,author,cover,description,status,is_hidden,tags,chapters_count) VALUES($1,$2,$3,$4,$5,$6,FALSE,$7::text[],$8)
+        ON CONFLICT(id) DO UPDATE SET cover=COALESCE(NULLIF(EXCLUDED.cover,''),mangas.cover),author=COALESCE(NULLIF(EXCLUDED.author,''),mangas.author),description=COALESCE(NULLIF(EXCLUDED.description,''),mangas.description),status=CASE WHEN EXCLUDED.status<>'Неизвестно' THEN EXCLUDED.status ELSE mangas.status END,chapters_count=GREATEST(mangas.chapters_count,EXCLUDED.chapters_count),is_hidden=FALSE`,
+        [id,x.title,x.author,x.cover,x.description,x.manga_status||'Неизвестно',Array.isArray(x.tags)?x.tags:[],Number(x.total_chapters)||0]);
+        if (x.chapter_url) {
+          const chapterKey = x.chapter_number == null ? (mangaHubNormalizeKey(x.chapter) || x.fingerprint) : String(x.chapter_number);
+          await pool.query(
+            `INSERT INTO public.manga_hub_chapter_links(manga_id,chapter_key,chapter_label,chapter_number,source_name,source_url,chapter_url)
+             VALUES($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT(manga_id,chapter_key,chapter_url) DO UPDATE SET
+               chapter_label=EXCLUDED.chapter_label,source_name=EXCLUDED.source_name,
+               source_url=EXCLUDED.source_url,last_seen_at=NOW()`,
+            [id,chapterKey,x.chapter || '',x.chapter_number ?? null,x.source_name || '',x.source_url,x.chapter_url]
+          );
+        }
+        await pool.query(
+          'UPDATE public.mangas SET chapters_count=GREATEST(chapters_count,$2) WHERE id=$1',
+          [id, Number(x.total_chapters) || 0]
+        );
+        await pool.query("UPDATE public.manga_hub_queue SET status='done',last_error=NULL WHERE fingerprint=$1",[x.fingerprint]);
+        if (!imported.some(row => row.id === id)) imported.push({id,title:x.title,cover:x.cover});
+      }catch(e){errors.push({title:x.title,error:e.message});await pool.query("UPDATE public.manga_hub_queue SET status='error',last_error=$1 WHERE fingerprint=$2",[e.message,x.fingerprint]);}
+    }
+    res.json({success:true,processed:q.rows.length,imported,errors});
+  }catch(e){console.error(e);res.status(500).json({success:false,error:e.message});}
+});
+
+// --- Фоновое сканирование Manga Hub на сервере Render ---
+// Не зависит от открытой вкладки браузера. Интервал и период обхода настраиваются env.
+let mangaHubWorkerRunning = false;
+const MANGA_HUB_WORKER_TICK_MS = Math.max(60_000, Number(process.env.MANGA_HUB_WORKER_TICK_MS) || 15 * 60_000);
+const MANGA_HUB_SOURCE_SCAN_HOURS = Math.max(1, Number(process.env.MANGA_HUB_SOURCE_SCAN_HOURS) || 6);
+
+async function mangaHubBackgroundTick() {
+  if (mangaHubWorkerRunning || mangaHubScanRunning) return;
+  mangaHubWorkerRunning = true;
+  try {
+    await ensureMangaHubTables();
+    await mangaHubSeedDefaultSources();
+    const due = await pool.query(
+      `SELECT * FROM public.manga_hub_sources
+       WHERE enabled=TRUE AND (last_scanned_at IS NULL OR last_scanned_at < NOW() - (COALESCE(scan_interval_minutes,$1)::text || ' minutes')::interval)
+       ORDER BY priority ASC LIMIT 8`,
+      [MANGA_HUB_SOURCE_SCAN_HOURS * 60]
+    );
+    if (!due.rows.length) return;
+    const result = await mangaHubScanSources(due.rows, { maxDetails: 30 });
+    for (const item of result.items || []) {
+      const fp = String(item.fingerprint || `${mangaHubNormalizeKey(item.title)}|${item.chapterNumber ?? 'title'}`);
+      await pool.query(
+        `INSERT INTO public.manga_hub_queue
+         (fingerprint,title,author,cover,description,tags,source_name,source_url,chapter,chapter_number,chapter_url,total_chapters,manga_status)
+         VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT(fingerprint) DO UPDATE SET
+           author=COALESCE(NULLIF(EXCLUDED.author,''),manga_hub_queue.author),
+           cover=COALESCE(NULLIF(EXCLUDED.cover,''),manga_hub_queue.cover),
+           description=COALESCE(NULLIF(EXCLUDED.description,''),manga_hub_queue.description),
+           tags=CASE WHEN jsonb_array_length(EXCLUDED.tags)>0 THEN EXCLUDED.tags ELSE manga_hub_queue.tags END,
+           last_seen_at=NOW(),
+           source_name=EXCLUDED.source_name,
+           source_url=EXCLUDED.source_url,
+           chapter=EXCLUDED.chapter,
+           chapter_number=EXCLUDED.chapter_number,
+           chapter_url=EXCLUDED.chapter_url,
+           total_chapters=GREATEST(manga_hub_queue.total_chapters,EXCLUDED.total_chapters),
+           manga_status=CASE WHEN EXCLUDED.manga_status<>'Неизвестно' THEN EXCLUDED.manga_status ELSE manga_hub_queue.manga_status END`,
+        [fp,item.title || 'Без названия',item.author || '',item.cover || '',item.description || '',
+          JSON.stringify(item.tags || []),item.source || '',item.sourceUrl || '',item.chapter || '',
+          item.chapterNumber ?? null,item.chapterUrl || '',item.totalChapters || 0,item.mangaStatus || 'Неизвестно']
+      );
+    }
+    for (const source of due.rows) {
+      const sourceErrors = (result.errors || []).filter(e => String(e).startsWith(String(source.name)));
+      await pool.query(
+        'UPDATE public.manga_hub_sources SET last_scanned_at=NOW(),last_error=$2,updated_at=NOW() WHERE id=$1',
+        [source.id, sourceErrors.length ? sourceErrors.join(' | ').slice(0,2000) : null]
+      );
+    }
+    mangaHubLastScanSummary = {
+      scannedAt: new Date().toISOString(),
+      queued: (result.items || []).length,
+      errors: result.errors || []
+    };
+    console.log('[Manga Hub background scan]', JSON.stringify(mangaHubLastScanSummary));
+  } catch (err) {
+    console.error('[Manga Hub background scan]', err && err.message ? err.message : err);
+  } finally {
+    mangaHubWorkerRunning = false;
+  }
+}
+
+if (String(process.env.MANGA_HUB_AUTO_SCAN || 'true').trim().toLowerCase() !== 'false') {
+  setTimeout(() => {
+    mangaHubBackgroundTick().catch(err => console.error('[Manga Hub initial scan]', err));
+    const timer = setInterval(() => {
+      mangaHubBackgroundTick().catch(err => console.error('[Manga Hub scheduled scan]', err));
+    }, MANGA_HUB_WORKER_TICK_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+  }, 12_000);
+}
+
+app.get('/api/manga-hub/manga/:mangaId/chapter-links', async (req,res) => {
+  try {
+    await ensureMangaHubTables();
+    const q = await pool.query(
+      `SELECT chapter_label,chapter_number,source_name,source_url,chapter_url,last_seen_at
+       FROM public.manga_hub_chapter_links WHERE manga_id=$1
+       ORDER BY chapter_number ASC NULLS LAST, chapter_label ASC`,
+      [String(req.params.mangaId || '')]
+    );
+    return res.json({ success:true, chapters:q.rows, count:q.rows.length });
+  } catch (e) {
+    console.error('GET manga-hub chapter links:',e);
+    return res.status(500).json({success:false,error:e.message || 'Ошибка загрузки ссылок на главы'});
+  }
+});
 
 // --- JSON 404 для всех неизвестных /api/* маршрутов ---
 app.use('/api', (_req, res) => {
