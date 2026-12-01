@@ -50,3 +50,11 @@ CREATE TABLE IF NOT EXISTS card_drop_cooldowns (
     user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     last_drop_at TIMESTAMP WITH TIMEZONE DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Поля профиля манги для Manga Hub (статус, тип, год выпуска, жанры, теги, счётчик глав)
+ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'Онгоинг';
+ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'Манхва';
+ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS release_year TEXT DEFAULT '';
+ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS genres TEXT[] DEFAULT '{}'::text[];
+ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT '{}'::text[];
+ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS chapters_count INTEGER DEFAULT 0;
