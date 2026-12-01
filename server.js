@@ -6164,7 +6164,7 @@ app.post('/api/admin/cleanup-non-russian', async (_req, res) => {
     }
 
     if (nonRuChapterIds.length > 0) {
-      await pool.query('DELETE FROM public.chapters WHERE id = ANY($1::bigint[])', [nonRuChapterIds]);
+      await pool.query('DELETE FROM public.chapters WHERE id::text = ANY($1::text[])', [nonRuChapterIds.map(String)]);
       if (SUPABASE_GATEWAY_URL && SUPABASE_GATEWAY_KEY) {
         const headers = { apikey: SUPABASE_GATEWAY_KEY, Authorization: `Bearer ${SUPABASE_GATEWAY_KEY}` };
         for (const ref of nonRuChapterRefs) {
@@ -6187,14 +6187,14 @@ app.post('/api/admin/cleanup-non-russian', async (_req, res) => {
         nonRuMangaIds.push(mid);
         deletedMangaTitles.push(m.title || mid);
       } else {
-        await pool.query('UPDATE public.mangas SET chapters_count = $2 WHERE id = $1', [mid, ruChCount]).catch(() => {});
+        await pool.query('UPDATE public.mangas SET chapters_count = $2 WHERE id::text = $1', [mid, ruChCount]).catch(() => {});
       }
     }
 
     if (nonRuMangaIds.length > 0) {
-      await pool.query('DELETE FROM public.chapters WHERE manga_id = ANY($1::text[])', [nonRuMangaIds]).catch(() => {});
-      await pool.query('DELETE FROM public.mangas WHERE id = ANY($1::text[])', [nonRuMangaIds]);
-      await pool.query('DELETE FROM public.manga_hub_tracked WHERE manga_id = ANY($1::text[])', [nonRuMangaIds]).catch(() => {});
+      await pool.query('DELETE FROM public.chapters WHERE manga_id::text = ANY($1::text[])', [nonRuMangaIds]).catch(() => {});
+      await pool.query('DELETE FROM public.mangas WHERE id::text = ANY($1::text[])', [nonRuMangaIds]);
+      await pool.query('DELETE FROM public.manga_hub_tracked WHERE manga_id::text = ANY($1::text[])', [nonRuMangaIds]).catch(() => {});
       if (SUPABASE_GATEWAY_URL && SUPABASE_GATEWAY_KEY) {
         const headers = { apikey: SUPABASE_GATEWAY_KEY, Authorization: `Bearer ${SUPABASE_GATEWAY_KEY}` };
         for (const mid of nonRuMangaIds) {
