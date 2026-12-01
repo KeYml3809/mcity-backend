@@ -3847,6 +3847,18 @@ function ymSortChapterPageUrls(rawUrls) {
   return enriched.map((item) => item.url);
 }
 
+function ymUnwrapNextImageUrl(rawUrl, baseUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return rawUrl;
+  try {
+    const u = new URL(rawUrl, baseUrl || 'https://yamiko.me');
+    if (u.pathname.includes('/_next/image') && u.searchParams.get('url')) {
+      const inner = u.searchParams.get('url');
+      return ymToAbsUrl(baseUrl || u.origin, inner) || rawUrl;
+    }
+  } catch (_) {}
+  return rawUrl;
+}
+
 function ymExtractImageTokensFromText(text) {
   const results = [];
   if (!text || typeof text !== 'string') return results;
@@ -3860,10 +3872,16 @@ function ymExtractImageTokensFromText(text) {
     .split('\\\\/').join('/')
     .split('\\/').join('/');
 
-  const tokenRe = /(?:https?:\/\/|\/)[^"'\s<>\\]+\.(?:jpe?g|png|webp)(?:\?[^"'\s<>\\]*)?/gi;
+  const tokenRe = /(?:https?:\/\/|\/)[^"'\s<>\\]+\.(?:jpe?g|png|webp|avif)(?:\?[^"'\s<>\\]*)?/gi;
   let m;
   while ((m = tokenRe.exec(s)) !== null) {
     if (m[0]) results.push(m[0]);
+  }
+  const nextImgRe = /\/_next\/image\?[^"'\s<>\\]+/gi;
+  let nm;
+  while ((nm = nextImgRe.exec(s)) !== null) {
+    const unwrapped = ymUnwrapNextImageUrl(nm[0], 'https://yamiko.me');
+    if (unwrapped && unwrapped !== nm[0]) results.push(unwrapped);
   }
   return results;
 }
@@ -3880,14 +3898,15 @@ function ymCollectUrlsFromAnyValue(val, baseUrl, outSet) {
         return;
       } catch (_) {}
     }
-    const found = ymExtractImageTokensFromText(trimmed);
+    const unwrappedTrimmed = ymUnwrapNextImageUrl(trimmed, baseUrl);
+    const found = ymExtractImageTokensFromText(unwrappedTrimmed);
     if (found.length > 0) {
       for (const fu of found) {
-        const abs = ymToAbsUrl(baseUrl, fu);
+        const abs = ymToAbsUrl(baseUrl, ymUnwrapNextImageUrl(fu, baseUrl));
         if (abs) outSet.add(abs);
       }
-    } else if (/\.(jpe?g|png|webp)(\?|$)/i.test(trimmed)) {
-      const abs = ymToAbsUrl(baseUrl, trimmed);
+    } else if (/\.(jpe?g|png|webp|avif)(\?|$)/i.test(unwrappedTrimmed)) {
+      const abs = ymToAbsUrl(baseUrl, unwrappedTrimmed);
       if (abs) outSet.add(abs);
     }
     return;
@@ -5973,6 +5992,7 @@ async function mangaHubRunSingleDownloadJob(job) {
               targetChap._prefetchedHtml ? { html: targetChap._prefetchedHtml, finalUrl: targetChap._prefetchedFinalUrl } : null
             );
 
+        console.log(`[MangaHub Pages] «${mangaRecord.title}» ${chTitle} (${targetChap.chapterUrl}): найдено страниц=${rawPages.length}${rawPages[0] ? ', пример=' + rawPages[0] : ''}`);
         if (!rawPages.length) {
           chapterErrors.push(`${chTitle}: страницы не найдены`);
           stoppedAtMissingNum = expectedNum;
@@ -6582,20 +6602,24 @@ app.get('/api/manga-hub/test-sources', async (_req, res) => {
   }
 });
 
-// Диагностика парсера и очереди закачки (открывается прямо в браузере: /api/manga-hub/debug?url=...)
+// Диагностика парсера, страниц глав и очереди закачки:
+// /api/manga-hub/debug?url=...&chapterUrl=...
 app.get('/api/manga-hub/debug', async (req, res) => {
   try {
     await ensureMangaHubTables();
     const testUrl = mangaHubSafeUrl(req.query.url || '');
+    const testChapterUrl = mangaHubSafeUrl(req.query.chapterUrl || '');
     const jobsRes = await pool.query(
-      `SELECT id, title, source_url, status, downloaded_chapters, skipped_chapters, total_chapters, current_chapter_label, last_error, updated_at
+      `SELECT id, title, source_url, status, downloaded_chapters, skipped_chapters, total_chapters, current_chapter_label, current_page, total_pages, last_error, updated_at
        FROM public.manga_hub_download_jobs
-       ORDER BY updated_at DESC LIMIT 15`
+       ORDER BY updated_at DESC LIMIT 12`
     );
     const trackedRes = await pool.query(
-      `SELECT manga_id, title, source_url, known_chapters, auto_sync, last_synced_at, last_error
-       FROM public.manga_hub_tracked
-       ORDER BY updated_at DESC LIMIT 15`
+      `SELECT t.manga_id, t.title, t.source_url, t.known_chapters, t.auto_sync, t.last_synced_at, t.last_error,
+              (SELECT COUNT(*)::int FROM public.chapters c WHERE c.manga_id::text = t.manga_id::text) AS db_chapters_count,
+              (SELECT COUNT(*)::int FROM public.chapters c WHERE c.manga_id::text = t.manga_id::text AND jsonb_array_length(COALESCE(c.pages, '[]'::jsonb)) > 0) AS db_chapters_with_pages
+       FROM public.manga_hub_tracked t
+       ORDER BY t.updated_at DESC LIMIT 12`
     );
 
     let probe = null;
@@ -6604,11 +6628,15 @@ app.get('/api/manga-hub/debug', async (req, res) => {
         const fetched = await mangaHubFetchHtml(testUrl);
         const $ = cheerio.load(fetched.html);
         const rawAnchorChapters = [];
+        const paginationLinks = [];
         $('a[href]').each((_, el) => {
           const href = $(el).attr('href') || '';
           const text = mangaHubNormalizeText($(el).text());
           if (/chapter|read|глав/i.test(`${href} ${text}`)) {
             rawAnchorChapters.push({ text: text.slice(0, 80), href: href.slice(0, 140) });
+          }
+          if (/page=|\/page\/|sort=|order=|tab=/i.test(href)) {
+            paginationLinks.push({ text: text.slice(0, 40), href: href.slice(0, 140) });
           }
         });
         const parsed = mangaHubExtractMangaFromPage(fetched.html, fetched.url, mangaHubDetectSourceName(fetched.url));
@@ -6620,9 +6648,9 @@ app.get('/api/manga-hub/debug', async (req, res) => {
           h1: mangaHubNormalizeText($('h1').first().text()),
           pageTitle: mangaHubNormalizeText($('title').first().text()),
           rawAnchorChaptersCount: rawAnchorChapters.length,
-          rawAnchorChaptersSample: rawAnchorChapters.slice(0, 15),
+          rawAnchorChaptersSample: rawAnchorChapters.slice(0, 10),
+          paginationLinksSample: paginationLinks.slice(0, 10),
           jsonChaptersCount: jsonChapters.length,
-          jsonChaptersSample: jsonChapters.slice(0, 10),
           parsedTitle: parsed?.title || null,
           parsedTotalChapters: parsed?.totalChapters || 0,
           parsedChaptersCount: parsed?.chapters?.length || 0,
@@ -6634,8 +6662,45 @@ app.get('/api/manga-hub/debug', async (req, res) => {
       }
     }
 
+    let chapterProbe = null;
+    if (testChapterUrl) {
+      try {
+        const fetched = await mangaHubFetchHtml(testChapterUrl, testChapterUrl);
+        const $ = cheerio.load(fetched.html);
+        const rawBodyImgs = [];
+        $('body img').each((_, el) => {
+          const src = $(el).attr('src') || $(el).attr('data-src') || $(el).attr('data-original') || '';
+          if (src) rawBodyImgs.push({ src: src.slice(0, 180), cls: String($(el).attr('class') || '').slice(0, 60), alt: String($(el).attr('alt') || '').slice(0, 40) });
+        });
+        const nextLinks = [];
+        $('a[href]').each((_, el) => {
+          const href = $(el).attr('href') || '';
+          const text = mangaHubNormalizeText($(el).text());
+          if (/chapter|read|след|впер|next/i.test(`${href} ${text}`)) {
+            nextLinks.push({ text: text.slice(0, 50), href: href.slice(0, 140), rel: $(el).attr('rel') || '' });
+          }
+        });
+        const extractedPages = await mangaHubExtractChapterPageImages(testChapterUrl, '', { html: fetched.html, finalUrl: fetched.url });
+        chapterProbe = {
+          requestedUrl: testChapterUrl,
+          finalUrl: fetched.url,
+          htmlLength: fetched.html.length,
+          h1: mangaHubNormalizeText($('h1').first().text()),
+          pageTitle: mangaHubNormalizeText($('title').first().text()),
+          rawBodyImgsCount: rawBodyImgs.length,
+          rawBodyImgsSample: rawBodyImgs.slice(0, 12),
+          extractedPagesCount: extractedPages.length,
+          extractedPagesSample: extractedPages.slice(0, 8),
+          nextLinksSample: nextLinks.slice(0, 10),
+        };
+      } catch (chProbeErr) {
+        chapterProbe = { requestedUrl: testChapterUrl, error: chProbeErr.message || String(chProbeErr) };
+      }
+    }
+
     return res.json({
       success: true,
+      telegramConfigured: Boolean(TG_BOT_TOKEN && TG_STORAGE_CHAT_ID),
       workerActive: mangaHubDownloadWorkerActive,
       activeJobIds: Array.from(mangaHubActiveJobIds),
       autoSyncRunning: mangaHubAutoSyncRunning,
@@ -6643,6 +6708,7 @@ app.get('/api/manga-hub/debug', async (req, res) => {
       jobs: jobsRes.rows,
       tracked: trackedRes.rows,
       probe,
+      chapterProbe,
     });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message || String(err) });
