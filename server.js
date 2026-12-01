@@ -4074,7 +4074,7 @@ function mangaHubSafeUrl(raw, base) {
     if (!['http:', 'https:'].includes(u.protocol)) return null;
     if (!MANGA_HUB_ALLOWED_HOSTS.has(u.hostname.toLowerCase())) return null;
     u.hash = '';
-    return u.toString();
+    return u.pathname === '/' ? u.origin : u.toString();
   } catch (_) { return null; }
 }
 
