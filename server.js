@@ -4171,8 +4171,8 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     if (!href || !mangaHubLooksLikeChapter(label, href)) return;
     const labelNumber = label.match(/(?:глава|chapter|chap\.?|ch\.?|episode|эпизод)[\s_\-/№#]*(\d+(?:[.,]\d+)?)/i)
       || label.match(/том[\s_№#]*(\d+(?:[.,]\d+)?)/i);
-    const slugNumber = href.match(/(?:chapter|chap|episode)[-_/](\\d+(?:[.,]\\d+)?)(?:[/?#-]|$)/i)
-      || href.match(/[?&](?:chapter|ch|episode|id)=(\\d+(?:[.,]\\d+)?)(?:&|$)/i);
+    const slugNumber = href.match(/(?:chapter|chap|episode)[-_/](\d+(?:[.,]\d+)?)(?:[/?#-]|$)/i)
+      || href.match(/[?&](?:chapter|ch|episode|id)=(\d+(?:[.,]\d+)?)(?:&|$)/i);
     const chapterNumber = labelNumber ? Number(labelNumber[1].replace(',', '.'))
       : (slugNumber ? Number(slugNumber[1].replace(',', '.')) : null);
     const chapterTitle = label || (chapterNumber !== null ? `Глава ${chapterNumber}` : 'Новая глава');
