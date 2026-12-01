@@ -4426,6 +4426,17 @@ async function ensureMangaHubTables() {
   await mangaHubDbInit;
 }
 function mangaHubSourceId(url) { return 'src_' + crypto.createHash('sha1').update(url).digest('hex').slice(0,16); }
+async function mangaHubSeedDefaultSources() {
+  const defaults = [
+    ['Yamiko','https://yamiko.me/'],['MangaHub','https://mangahub.ru/'],['MangaShi','https://mangashi.org/']
+  ];
+  for (const [name,url] of defaults) {
+    await pool.query(
+      'INSERT INTO public.manga_hub_sources(id,name,url) VALUES($1,$2,$3) ON CONFLICT(url) DO NOTHING',
+      [mangaHubSourceId(url),name,url]
+    );
+  }
+}
 app.get('/api/manga-hub/sources', async (_req,res) => {
   try {
     await ensureMangaHubTables();
@@ -4464,6 +4475,7 @@ app.get('/api/manga-hub/overview',async(_req,res)=>{
 app.post('/api/manga-hub/scan-now',async(_req,res)=>{
   try{
     await ensureMangaHubTables();
+    await mangaHubSeedDefaultSources();
     const q=await pool.query("SELECT * FROM public.manga_hub_sources WHERE enabled=TRUE ORDER BY priority LIMIT 8");
     if(!q.rows.length)return res.status(400).json({success:false,error:'Нет включённых источников'});
     const result=await mangaHubScanSources(q.rows,{maxDetails:30});
@@ -4536,6 +4548,7 @@ async function mangaHubBackgroundTick() {
   mangaHubWorkerRunning = true;
   try {
     await ensureMangaHubTables();
+    await mangaHubSeedDefaultSources();
     const due = await pool.query(
       `SELECT * FROM public.manga_hub_sources
        WHERE enabled=TRUE AND (last_scanned_at IS NULL OR last_scanned_at < NOW() - (COALESCE(scan_interval_minutes,$1)::text || ' minutes')::interval)
