@@ -4192,7 +4192,7 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
 async function mangaHubExpandChapterList(item, options = {}) {
   if (!item || !Array.isArray(item.chapters) || !item.chapters.length) return item;
   const host = (() => { try { return new URL(item.sourceUrl).hostname; } catch (_) { return ''; } })();
-  if (!host.includes('yamiko')) return item;
+  if (!host.includes('yamiko') && !host.includes('mangashi')) return item;
   const target = Math.min(1000, Math.max(item.chapters.length, Number(item.totalChapters) || item.chapters.length));
   const maxPages = Math.max(1, Math.min(100, Number(options.maxChapterPages) || 80));
   const byUrl = new Map(item.chapters.filter(x => x.chapterUrl).map(x => [x.chapterUrl, x]));
