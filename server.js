@@ -2454,8 +2454,11 @@ app.post('/api/db/query', async (req, res) => {
 
 async function ensureVkMangaAndChaptersSchema() {
   try {
-    await pool.query(` CREATE TABLE IF NOT EXISTS public.mangas ( id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT DEFAULT '', cover TEXT DEFAULT '', description TEXT DEFAULT '', status TEXT DEFAULT 'Онгоинг', is_hidden BOOLEAN DEFAULT FALSE, tags TEXT[] DEFAULT '{}'::text[], chapters_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW() ) `);
+    await pool.query(` CREATE TABLE IF NOT EXISTS public.mangas ( id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT DEFAULT '', cover TEXT DEFAULT '', description TEXT DEFAULT '', status TEXT DEFAULT 'Онгоинг', media_type TEXT DEFAULT 'Манхва', release_year TEXT DEFAULT '', genres TEXT[] DEFAULT '{}'::text[], is_hidden BOOLEAN DEFAULT FALSE, tags TEXT[] DEFAULT '{}'::text[], chapters_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW() ) `);
     await pool.query(`ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'Онгоинг'`).catch(() => {});
+    await pool.query(`ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS media_type TEXT DEFAULT 'Манхва'`).catch(() => {});
+    await pool.query(`ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS release_year TEXT DEFAULT ''`).catch(() => {});
+    await pool.query(`ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS genres TEXT[] DEFAULT '{}'::text[]`).catch(() => {});
     await pool.query(`ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT '{}'::text[]`).catch(() => {});
     const mangaTagsType = await pool.query(`SELECT udt_name FROM information_schema.columns WHERE table_schema='public' AND table_name='mangas' AND column_name='tags'`);
     if (mangaTagsType.rows[0]?.udt_name === '_jsonb') {
@@ -2640,39 +2643,94 @@ async function syncMangaAndChapterToSupabaseGateway(mangaRecord, chapterRecord) 
     Prefer: 'resolution=merge-duplicates',
   };
 
-  if (mangaRecord) {
+  if (mangaRecord && mangaRecord.id) {
+    const fullRow = {
+      id: String(mangaRecord.id),
+      title: String(mangaRecord.title || 'Без названия'),
+      author: String(mangaRecord.author || ''),
+      cover: String(mangaRecord.cover || ''),
+      description: String(mangaRecord.description || ''),
+      status: String(mangaRecord.status || 'Онгоинг'),
+      media_type: String(mangaRecord.media_type || mangaRecord.mediaType || 'Манхва'),
+      release_year: String(mangaRecord.release_year || mangaRecord.releaseYear || ''),
+      genres: Array.isArray(mangaRecord.genres) ? mangaRecord.genres : [],
+      is_hidden: false,
+      tags: Array.isArray(mangaRecord.tags) ? mangaRecord.tags : [],
+      chapters_count: Number(mangaRecord.chapters_count || 0),
+    };
     try {
-      await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas`, {
+      const r1 = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?on_conflict=id`, {
         method: 'POST',
         headers,
-        body: JSON.stringify([{
-          id: String(mangaRecord.id),
-          title: String(mangaRecord.title),
-          author: String(mangaRecord.author || 'VK'),
-          cover: String(mangaRecord.cover || ''),
-          description: String(mangaRecord.description || ''),
-          is_hidden: false,
-          tags: Array.isArray(mangaRecord.tags) ? mangaRecord.tags : ['Манхва'],
-          chapters_count: Number(mangaRecord.chapters_count || 0),
-        }]),
+        body: JSON.stringify([fullRow]),
       });
-    } catch (_) {}
+      if (!r1.ok) {
+        // Fallback 1: без новых колонок (media_type/release_year/genres), если их нет в схеме Supabase
+        const midRow = {
+          id: fullRow.id,
+          title: fullRow.title,
+          author: fullRow.author,
+          cover: fullRow.cover,
+          description: fullRow.description,
+          status: fullRow.status,
+          is_hidden: false,
+          tags: fullRow.tags,
+          chapters_count: fullRow.chapters_count,
+        };
+        const r2 = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?on_conflict=id`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify([midRow]),
+        });
+        if (!r2.ok) {
+          // Fallback 2: минимальный набор колонок
+          await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?on_conflict=id`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify([{
+              id: fullRow.id,
+              title: fullRow.title,
+              author: fullRow.author,
+              cover: fullRow.cover,
+              description: fullRow.description,
+            }]),
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('[Supabase Sync Manga]:', err.message || err);
+    }
   }
 
-  if (chapterRecord) {
+  if (chapterRecord && chapterRecord.manga_id) {
+    const chapRow = {
+      manga_id: String(chapterRecord.manga_id),
+      chapter_number: Number(chapterRecord.chapter_number),
+      title: String(chapterRecord.title || `Глава ${chapterRecord.chapter_number}`),
+      pages: Array.isArray(chapterRecord.pages) ? chapterRecord.pages : [],
+      source_library: chapterRecord.source_library || 'MangaHub',
+    };
     try {
-      await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters`, {
+      const rc = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters?on_conflict=manga_id,chapter_number`, {
         method: 'POST',
         headers,
-        body: JSON.stringify([{
-          manga_id: String(chapterRecord.manga_id),
-          chapter_number: Number(chapterRecord.chapter_number),
-          title: String(chapterRecord.title),
-          pages: Array.isArray(chapterRecord.pages) ? chapterRecord.pages : [],
-          source_library: chapterRecord.source_library || 'VK Article',
-        }]),
+        body: JSON.stringify([chapRow]),
       });
-    } catch (_) {}
+      if (!rc.ok) {
+        await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters?on_conflict=manga_id,chapter_number`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify([{
+            manga_id: chapRow.manga_id,
+            chapter_number: chapRow.chapter_number,
+            title: chapRow.title,
+            pages: chapRow.pages,
+          }]),
+        });
+      }
+    } catch (err) {
+      console.warn('[Supabase Sync Chapter]:', err.message || err);
+    }
   }
 }
 
@@ -4177,6 +4235,23 @@ function mangaHubParseStatus(text) {
   return 'Онгоинг';
 }
 
+function mangaHubDetectMediaType(text, tagsAndGenres = []) {
+  const combined = `${String(text || '')} ${(Array.isArray(tagsAndGenres) ? tagsAndGenres.join(' ') : '')}`.toLowerCase();
+  if (/маньхуа|manhua|китайск/i.test(combined)) return 'Маньхуа';
+  if (/вебтун|webtoon|руманга/i.test(combined)) return 'Вебтун';
+  if (/манхва|manhwa|корейск/i.test(combined)) return 'Манхва';
+  if (/манга|manga|японск/i.test(combined)) return 'Манга';
+  return 'Манхва';
+}
+
+function mangaHubExtractYear(text) {
+  const s = String(text || '');
+  const labeled = s.match(/(?:год(?:\s+выпуска|\s+релиза)?|выпуск|релиз|year|released)\s*[:\-–—]?\s*(19[7-9]\d|20[0-3]\d)/i);
+  if (labeled) return labeled[1];
+  const bare = s.match(/\b(19[89]\d|20[0-2]\d)\b/);
+  return bare ? bare[1] : '';
+}
+
 function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
   const $ = cheerio.load(html);
   const rawTitle = mangaHubNormalizeText(
@@ -4190,15 +4265,16 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
   if (!title || title.length < 2) return null;
 
   const description = mangaHubNormalizeText(
-    $('[class*="description"], [class*="synopsis"], [itemprop="description"]').first().text()
+    $('[class*="description"], [class*="synopsis"], [itemprop="description"], [class*="summary"], [class*="about"]').first().text()
     || $('meta[property="og:description"]').attr('content')
+    || $('meta[name="description"]').attr('content')
     || ''
   );
 
   const coverCandidates = [
-    $('[class*="cover"] img, [class*="poster"] img').first().attr('data-src'),
-    $('[class*="cover"] img, [class*="poster"] img').first().attr('data-original'),
-    $('[class*="cover"] img, [class*="poster"] img').first().attr('src'),
+    $('[class*="cover"] img, [class*="poster"] img, [class*="thumb"] img').first().attr('data-src'),
+    $('[class*="cover"] img, [class*="poster"] img, [class*="thumb"] img').first().attr('data-original'),
+    $('[class*="cover"] img, [class*="poster"] img, [class*="thumb"] img').first().attr('src'),
     $('meta[property="og:image"]').attr('content'),
     $('main img').first().attr('data-src'),
     $('main img').first().attr('src'),
@@ -4212,12 +4288,42 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     }
   }
 
-  const author = mangaHubNormalizeText($('[class*="author"], [itemprop="author"]').first().text()) || sourceName || '';
+  let author = mangaHubNormalizeText(
+    $('[class*="author"] a, [class*="author"], [itemprop="author"], a[href*="/author"], a[href*="/person"]').first().text()
+  );
+  author = author.replace(/^(?:автор|художник|author)\s*[:\-–—]?\s*/i, '').trim();
+
+  const genres = [];
   const tags = [];
-  $('[class*="genre"] a, [class*="tag"] a, a[href*="genre"], a[href*="tag"]').each((_, el) => {
-    const tag = mangaHubNormalizeText($(el).text()).replace(/^#/, '');
-    if (tag && tag.length <= 40 && !tags.includes(tag) && tags.length < 20) tags.push(tag);
+  $('[class*="genre"] a, a[href*="genre"], [itemprop="genre"]').each((_, el) => {
+    const g = mangaHubNormalizeText($(el).text()).replace(/^#/, '');
+    if (g && g.length >= 2 && g.length <= 40 && !genres.includes(g) && genres.length < 15) genres.push(g);
   });
+  $('[class*="tag"] a, a[href*="tag"], [class*="category"] a').each((_, el) => {
+    const t = mangaHubNormalizeText($(el).text()).replace(/^#/, '');
+    if (t && t.length >= 2 && t.length <= 40 && !tags.includes(t) && tags.length < 20) tags.push(t);
+  });
+  // Если сайт не разделяет жанры и теги, дублируем жанры в теги для поиска
+  if (tags.length === 0 && genres.length > 0) {
+    genres.forEach(g => { if (!tags.includes(g)) tags.push(g); });
+  }
+  if (genres.length === 0 && tags.length > 0) {
+    tags.slice(0, 8).forEach(t => { if (!genres.includes(t)) genres.push(t); });
+  }
+
+  // Извлекаем мета-блок (информация о тайтле: год, тип, статус, автор)
+  const metaText = mangaHubNormalizeText(
+    $('[class*="info"], [class*="meta"], [class*="detail"], [class*="stats"], dl, table').text()
+  ).slice(0, 3000) || mangaHubNormalizeText($('body').text()).slice(0, 4000);
+
+  if (!author) {
+    const authMatch = metaText.match(/(?:автор|author)\s*[:\-–—]\s*([^\n|,;]{2,60})/i);
+    if (authMatch) author = authMatch[1].trim();
+  }
+
+  const releaseYear = mangaHubExtractYear(metaText);
+  const status = mangaHubParseStatus(metaText);
+  const mediaType = mangaHubDetectMediaType(metaText, [...genres, ...tags]);
 
   const chapterMap = new Map();
   $('a[href]').each((_, el) => {
@@ -4249,9 +4355,7 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     return a.chapterNumber - b.chapterNumber;
   });
 
-  const bodyText = mangaHubNormalizeText($('body').text());
-  const status = mangaHubParseStatus(bodyText.slice(0, 4000));
-  const totalMatch = bodyText.slice(0, 4000).match(/(\d{1,5})\s*(?:глав(?:а|ы)?|chapters?)/i);
+  const totalMatch = metaText.match(/(\d{1,5})\s*(?:глав(?:а|ы)?|chapters?)/i);
   const highestChapter = chapters.reduce((max, ch) => ch.chapterNumber == null ? max : Math.max(max, ch.chapterNumber), 0);
   const totalChapters = Math.max(
     chapters.length,
@@ -4263,9 +4367,12 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     title,
     totalChapters,
     status,
-    author,
+    mediaType,
+    releaseYear,
+    author: author || sourceName || mangaHubDetectSourceName(pageUrl),
     cover: cover || '',
     description,
+    genres,
     tags,
     source: sourceName || mangaHubDetectSourceName(pageUrl),
     sourceUrl: pageUrl,
@@ -4711,8 +4818,10 @@ async function mangaHubResolveOrCreateManga(parsedManga, chaptersCount) {
   await ensureVkMangaAndChaptersSchema();
   const normKey = ymNormalizeMangaTitleKey(parsedManga.title);
   const { rows: allMangas } = await pool.query(
-    'SELECT id, title, cover, author, description, status, tags, chapters_count FROM public.mangas'
-  );
+    'SELECT id, title, cover, author, description, status, media_type, release_year, genres, tags, chapters_count FROM public.mangas'
+  ).catch(async () => {
+    return pool.query('SELECT id, title, cover, author, description, status, tags, chapters_count FROM public.mangas');
+  });
 
   let existing = null;
   for (const row of allMangas) {
@@ -4742,23 +4851,34 @@ async function mangaHubResolveOrCreateManga(parsedManga, chaptersCount) {
     }
   }
 
-  const tagsArr = (Array.isArray(parsedManga.tags) && parsedManga.tags.length > 0)
-    ? parsedManga.tags.map(t => String(t).trim()).filter(Boolean).slice(0, 15)
-    : [parsedManga.source || 'Манхва'];
+  const genresArr = (Array.isArray(parsedManga.genres) && parsedManga.genres.length > 0)
+    ? parsedManga.genres.map(g => String(g).trim()).filter(Boolean).slice(0, 15)
+    : (Array.isArray(existing?.genres) ? existing.genres : []);
 
-  const mangaStatus = parsedManga.status || 'Онгоинг';
+  const tagsArr = (Array.isArray(parsedManga.tags) && parsedManga.tags.length > 0)
+    ? parsedManga.tags.map(t => String(t).trim()).filter(Boolean).slice(0, 20)
+    : (Array.isArray(existing?.tags) && existing.tags.length > 0 ? existing.tags : (genresArr.length ? genresArr : [parsedManga.source || 'Манхва']));
+
+  const mangaStatus = parsedManga.status || existing?.status || 'Онгоинг';
+  const mediaType = parsedManga.mediaType || parsedManga.media_type || existing?.media_type || 'Манхва';
+  const releaseYear = parsedManga.releaseYear || parsedManga.release_year || existing?.release_year || '';
   const finalTitle = (existing && existing.title) || parsedManga.title;
-  const finalAuthor = (existing && existing.author) || parsedManga.author || parsedManga.source || 'Mcity';
-  const finalDesc = (existing && existing.description) || parsedManga.description || '';
+  const finalAuthor = parsedManga.author || (existing && existing.author) || parsedManga.source || 'Mcity';
+  const finalDesc = parsedManga.description || (existing && existing.description) || '';
+  const localChaptersCount = Number(existing?.chapters_count || 0);
 
   await pool.query(
-    `INSERT INTO public.mangas (id, title, author, cover, description, status, is_hidden, tags, chapters_count)
-     VALUES ($1,$2,$3,$4,$5,$6,FALSE,$7::text[],$8)
+    `INSERT INTO public.mangas (id, title, author, cover, description, status, media_type, release_year, genres, is_hidden, tags, chapters_count)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::text[],FALSE,$10::text[],$11)
      ON CONFLICT (id) DO UPDATE SET
        cover = COALESCE(NULLIF(EXCLUDED.cover, ''), public.mangas.cover),
        author = COALESCE(NULLIF(EXCLUDED.author, ''), public.mangas.author),
        description = COALESCE(NULLIF(EXCLUDED.description, ''), public.mangas.description),
        status = COALESCE(NULLIF(EXCLUDED.status, ''), public.mangas.status),
+       media_type = COALESCE(NULLIF(EXCLUDED.media_type, ''), public.mangas.media_type),
+       release_year = COALESCE(NULLIF(EXCLUDED.release_year, ''), public.mangas.release_year),
+       genres = CASE WHEN array_length(EXCLUDED.genres, 1) > 0 THEN EXCLUDED.genres ELSE public.mangas.genres END,
+       tags = CASE WHEN array_length(EXCLUDED.tags, 1) > 0 THEN EXCLUDED.tags ELSE public.mangas.tags END,
        is_hidden = FALSE`,
     [
       targetId,
@@ -4767,8 +4887,11 @@ async function mangaHubResolveOrCreateManga(parsedManga, chaptersCount) {
       resolvedCover,
       finalDesc,
       mangaStatus,
+      mediaType,
+      releaseYear,
+      genresArr,
       tagsArr,
-      Math.max(Number(existing?.chapters_count || 0), Number(chaptersCount || 0)),
+      localChaptersCount,
     ]
   );
 
@@ -4779,8 +4902,14 @@ async function mangaHubResolveOrCreateManga(parsedManga, chaptersCount) {
     cover: resolvedCover,
     description: finalDesc,
     status: mangaStatus,
+    mediaType,
+    media_type: mediaType,
+    releaseYear,
+    release_year: releaseYear,
+    genres: genresArr,
     tags: tagsArr,
-    chapters_count: Math.max(Number(existing?.chapters_count || 0), Number(chaptersCount || 0)),
+    is_hidden: false,
+    chapters_count: localChaptersCount,
   };
 
   await syncMangaAndChapterToSupabaseGateway(mangaRecord, null);
@@ -4824,17 +4953,81 @@ async function mangaHubSaveChapterToDbAndSupabase(mangaId, mangaTitle, chapterSe
 // ============================================================================
 async function mangaHubEnqueueDownloadJob(item, options = {}) {
   await ensureMangaHubTables();
+  await ensureVkMangaAndChaptersSchema();
   const sourceUrl = mangaHubSafeUrl(item?.sourceUrl || item?.url);
   if (!sourceUrl) throw new Error('Некорректная ссылка на мангу (разрешены mangashi.org, mangahub.ru, yamiko.me)');
   const sourceName = mangaHubNormalizeText(item?.sourceName || item?.source) || mangaHubDetectSourceName(sourceUrl);
-  const title = mangaHubNormalizeText(item?.title) || 'Загрузка названия...';
-  const cover = mangaHubSafeAssetUrl(item?.cover || '', sourceUrl);
-  const mangaStatus = mangaHubNormalizeText(item?.mangaStatus || item?.status) || 'Онгоинг';
-  const totalChapters = Math.max(0, Number(item?.totalChapters || item?.chapters_count || 0));
   const autoSync = item?.autoSync !== false;
   const isAutoUpdate = Boolean(options.isAutoUpdate);
 
-  // Если эта манга уже в очереди или качается — возвращаем существующую задачу
+  // СРАЗУ парсим страницу тайтла и создаём полноценный профиль манги у нас на сайте
+  let parsedMeta = null;
+  if (!isAutoUpdate) {
+    try {
+      const fetched = await mangaHubFetchHtml(sourceUrl);
+      parsedMeta = mangaHubExtractMangaFromPage(fetched.html, fetched.url, sourceName);
+    } catch (metaErr) {
+      console.warn(`[MangaHub Enqueue Meta] ${sourceUrl}:`, metaErr.message || metaErr);
+    }
+  }
+
+  const title = mangaHubNormalizeText(parsedMeta?.title || item?.title) || 'Без названия';
+  const coverRaw = parsedMeta?.cover || mangaHubSafeAssetUrl(item?.cover || '', sourceUrl);
+  const mangaStatus = mangaHubNormalizeText(parsedMeta?.status || item?.mangaStatus || item?.status) || 'Онгоинг';
+  const totalChapters = Math.max(
+    Number(parsedMeta?.totalChapters || 0),
+    Number(parsedMeta?.chapters?.length || 0),
+    Number(item?.totalChapters || item?.chapters_count || 0)
+  );
+
+  // Создаём профиль манги в БД (mangas) и синхронизируем с Supabase прямо сейчас!
+  let createdManga = null;
+  try {
+    createdManga = await mangaHubResolveOrCreateManga({
+      title,
+      author: parsedMeta?.author || item?.author || sourceName,
+      cover: coverRaw,
+      description: parsedMeta?.description || item?.description || '',
+      status: mangaStatus,
+      mediaType: parsedMeta?.mediaType || 'Манхва',
+      releaseYear: parsedMeta?.releaseYear || '',
+      genres: Array.isArray(parsedMeta?.genres) ? parsedMeta.genres : [],
+      tags: Array.isArray(parsedMeta?.tags) ? parsedMeta.tags : (Array.isArray(item?.tags) ? item.tags : []),
+      source: sourceName,
+      sourceUrl,
+    }, 0);
+
+    // Привязываем в каталоге и в отслеживании сразу
+    await pool.query(
+      `UPDATE public.manga_hub_catalog
+       SET manga_id = $2, title = $3, cover = COALESCE(NULLIF($4, ''), cover),
+           total_chapters = GREATEST(total_chapters, $5), manga_status = $6, updated_at = NOW()
+       WHERE source_url = $1`,
+      [sourceUrl, createdManga.id, createdManga.title, createdManga.cover || '', totalChapters, mangaStatus]
+    ).catch(() => {});
+
+    await pool.query(
+      `INSERT INTO public.manga_hub_tracked
+       (manga_id, title, source_name, source_url, cover, manga_status, known_chapters, auto_sync, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())
+       ON CONFLICT (manga_id) DO UPDATE SET
+         title = EXCLUDED.title,
+         source_name = EXCLUDED.source_name,
+         source_url = EXCLUDED.source_url,
+         cover = COALESCE(NULLIF(EXCLUDED.cover, ''), public.manga_hub_tracked.cover),
+         manga_status = EXCLUDED.manga_status,
+         known_chapters = GREATEST(public.manga_hub_tracked.known_chapters, EXCLUDED.known_chapters),
+         updated_at = NOW()`,
+      [createdManga.id, createdManga.title, sourceName, sourceUrl, createdManga.cover || '', mangaStatus, totalChapters, autoSync]
+    ).catch(() => {});
+  } catch (createErr) {
+    console.warn(`[MangaHub Enqueue CreateProfile] ${title}:`, createErr.message || createErr);
+  }
+
+  const finalMangaId = createdManga?.id || item?.mangaId || null;
+  const finalCover = createdManga?.cover || coverRaw;
+
+  // Если эта манга уже в очереди или качается — возвращаем существующую задачу + профиль
   const existing = await pool.query(
     `SELECT * FROM public.manga_hub_download_jobs
      WHERE source_url = $1 AND status IN ('queued', 'downloading', 'paused')
@@ -4842,7 +5035,7 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
     [sourceUrl]
   );
   if (existing.rows.length > 0) {
-    return { job: existing.rows[0], alreadyQueued: true };
+    return { job: existing.rows[0], manga: createdManga, alreadyQueued: true };
   }
 
   const jobId = 'dl_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
@@ -4852,12 +5045,12 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
      (id, source_url, source_name, title, cover, manga_status, manga_id, status, priority, total_chapters, auto_sync, is_auto_update)
      VALUES ($1,$2,$3,$4,$5,$6,$7,'queued',$8,$9,$10,$11)
      RETURNING *`,
-    [jobId, sourceUrl, sourceName, title, cover, mangaStatus, item?.mangaId || null, priority, totalChapters, autoSync, isAutoUpdate]
+    [jobId, sourceUrl, sourceName, createdManga?.title || title, finalCover, mangaStatus, finalMangaId, priority, totalChapters, autoSync, isAutoUpdate]
   );
 
   // Сразу будим воркер очереди
   setTimeout(() => { mangaHubProcessNextDownloadJob().catch(() => {}); }, 200);
-  return { job: rows[0], alreadyQueued: false };
+  return { job: rows[0], manga: createdManga, alreadyQueued: false };
 }
 
 async function mangaHubProcessNextDownloadJob() {
@@ -5347,16 +5540,18 @@ app.post('/api/manga-hub/downloads/enqueue', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Не переданы манги для закачки' });
     }
     const jobs = [];
+    const createdMangas = [];
     const errors = [];
     for (const item of rawItems.slice(0, 50)) {
       try {
         const result = await mangaHubEnqueueDownloadJob(item);
         jobs.push(result.job);
+        if (result.manga) createdMangas.push(result.manga);
       } catch (e) {
         errors.push(`${item?.title || item?.sourceUrl || 'Манга'}: ${e.message || e}`);
       }
     }
-    return res.json({ success: true, queuedCount: jobs.length, jobs, errors });
+    return res.json({ success: true, queuedCount: jobs.length, jobs, mangas: createdMangas, errors });
   } catch (err) {
     console.error('POST /api/manga-hub/downloads/enqueue:', err);
     return res.status(500).json({ success: false, error: err.message || 'Ошибка постановки в очередь' });
