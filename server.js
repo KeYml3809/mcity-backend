@@ -4575,14 +4575,16 @@ app.put('/api/manga-hub/sources', async (req, res) => {
   try {
     await ensureMangaHubAutomationTables();
     const list = Array.isArray(req.body?.sources) ? req.body.sources : [];
-    if (!list.length || list.length > 20) {
-      return res.status(400).json({ success: false, error: 'Передайте от 1 до 20 источников' });
+    if (list.length > 20) {
+      return res.status(400).json({ success: false, error: 'Можно передать не более 20 источников' });
     }
     const saved = [];
+    const acceptedUrls = [];
     for (const raw of list) {
       const url = mangaHubSafeUrl(raw?.url);
       const name = mangaHubNormalizeText(raw?.name).slice(0, 100);
       if (!url || !name) continue;
+      acceptedUrls.push(url);
       const interval = Math.max(60, Math.min(10080, Math.floor(Number(raw.scanIntervalMinutes) || 360)));
       const enabled = raw.enabled !== false;
       const { rows } = await pool.query(
@@ -4595,6 +4597,10 @@ app.put('/api/manga-hub/sources', async (req, res) => {
       );
       if (rows[0]) saved.push(rows[0]);
     }
+    await pool.query(
+      'UPDATE public.manga_hub_sources SET enabled=FALSE,updated_at=NOW() WHERE NOT (url = ANY($1::text[]))',
+      [acceptedUrls]
+    );
     return res.json({ success: true, sources: saved });
   } catch (err) {
     console.error('PUT /api/manga-hub/sources:', err);
