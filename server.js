@@ -2629,61 +2629,105 @@ async function syncMangaAndChapterToSupabaseGateway(mangaRecord, chapterRecord) 
   };
 
   if (mangaRecord && mangaRecord.id) {
-    const fullRow = {
-      id: String(mangaRecord.id),
-      title: String(mangaRecord.title || 'Без названия'),
-      author: String(mangaRecord.author || ''),
-      cover: String(mangaRecord.cover || ''),
-      description: String(mangaRecord.description || ''),
-      status: String(mangaRecord.status || 'Онгоинг'),
-      media_type: String(mangaRecord.media_type || mangaRecord.mediaType || 'Манхва'),
-      release_year: String(mangaRecord.release_year || mangaRecord.releaseYear || ''),
-      genres: Array.isArray(mangaRecord.genres) ? mangaRecord.genres : [],
-      is_hidden: false,
-      tags: Array.isArray(mangaRecord.tags) ? mangaRecord.tags : [],
-      chapters_count: Number(mangaRecord.chapters_count || 0),
-    };
-    try {
-      const r1 = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?on_conflict=id`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify([fullRow]),
-      });
-      if (!r1.ok) {
-        // Fallback 1: без новых колонок (media_type/release_year/genres), если их нет в схеме Supabase
-        const midRow = {
-          id: fullRow.id,
-          title: fullRow.title,
-          author: fullRow.author,
-          cover: fullRow.cover,
-          description: fullRow.description,
-          status: fullRow.status,
-          is_hidden: false,
-          tags: fullRow.tags,
-          chapters_count: fullRow.chapters_count,
-        };
-        const r2 = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?on_conflict=id`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify([midRow]),
-        });
-        if (!r2.ok) {
-          // Fallback 2: минимальный набор колонок
-          await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?on_conflict=id`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify([{
-              id: fullRow.id,
-              title: fullRow.title,
-              author: fullRow.author,
-              cover: fullRow.cover,
-              description: fullRow.description,
-            }]),
+    const mangaIdStr = String(mangaRecord.id);
+
+    // Если это частичное обновление (например, только счётчик глав после скачивания главы) — делаем PATCH,
+    // чтобы НИКОГДА не затирать обложку, описание, теги и жанры пустыми значениями!
+    if (mangaRecord._partialUpdate) {
+      const patchObj = {};
+      if (mangaRecord.chapters_count !== undefined) patchObj.chapters_count = Number(mangaRecord.chapters_count || 0);
+      if (mangaRecord.cover) patchObj.cover = String(mangaRecord.cover);
+      if (mangaRecord.description) patchObj.description = String(mangaRecord.description);
+      if (mangaRecord.status) patchObj.status = String(mangaRecord.status);
+      if (Array.isArray(mangaRecord.tags) && mangaRecord.tags.length > 0) patchObj.tags = mangaRecord.tags;
+      if (Array.isArray(mangaRecord.genres) && mangaRecord.genres.length > 0) patchObj.genres = mangaRecord.genres;
+
+      if (Object.keys(patchObj).length > 0) {
+        try {
+          await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?id=eq.${encodeURIComponent(mangaIdStr)}`, {
+            method: 'PATCH',
+            headers: {
+              apikey: SUPABASE_GATEWAY_KEY,
+              Authorization: `Bearer ${SUPABASE_GATEWAY_KEY}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(patchObj),
           });
+        } catch (err) {
+          console.warn('[Supabase Patch Manga]:', err.message || err);
         }
       }
-    } catch (err) {
-      console.warn('[Supabase Sync Manga]:', err.message || err);
+    } else {
+      const fullRow = {
+        id: mangaIdStr,
+        title: String(mangaRecord.title || 'Без названия'),
+        author: String(mangaRecord.author || ''),
+        cover: String(mangaRecord.cover || ''),
+        description: String(mangaRecord.description || ''),
+        status: String(mangaRecord.status || 'Онгоинг'),
+        media_type: String(mangaRecord.media_type || mangaRecord.mediaType || 'Манхва'),
+        release_year: String(mangaRecord.release_year || mangaRecord.releaseYear || ''),
+        genres: Array.isArray(mangaRecord.genres) ? mangaRecord.genres : [],
+        is_hidden: false,
+        tags: Array.isArray(mangaRecord.tags) ? mangaRecord.tags : [],
+        chapters_count: Number(mangaRecord.chapters_count || 0),
+      };
+      try {
+        const r1 = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?on_conflict=id`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify([fullRow]),
+        });
+        if (!r1.ok) {
+          // Fallback 1: без новых колонок (media_type/release_year/genres), если их нет в схеме Supabase
+          const midRow = {
+            id: fullRow.id,
+            title: fullRow.title,
+            author: fullRow.author,
+            cover: fullRow.cover,
+            description: fullRow.description,
+            status: fullRow.status,
+            is_hidden: false,
+            tags: fullRow.tags,
+            chapters_count: fullRow.chapters_count,
+          };
+          const r2 = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?on_conflict=id`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify([midRow]),
+          });
+          if (!r2.ok) {
+            // Fallback 2: минимальный набор колонок + tags
+            const r3 = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?on_conflict=id`, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify([{
+                id: fullRow.id,
+                title: fullRow.title,
+                author: fullRow.author,
+                cover: fullRow.cover,
+                description: fullRow.description,
+                tags: fullRow.tags,
+              }]),
+            });
+            if (!r3.ok) {
+              await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/mangas?on_conflict=id`, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify([{
+                  id: fullRow.id,
+                  title: fullRow.title,
+                  author: fullRow.author,
+                  cover: fullRow.cover,
+                  description: fullRow.description,
+                }]),
+              });
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('[Supabase Sync Manga]:', err.message || err);
+      }
     }
   }
 
@@ -3290,53 +3334,113 @@ function ymIsValidCoverCandidate(url, pageUrl) {
   }
 }
 
+function ymDecodeJsonString(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '')
+    .replace(/\\t/g, ' ')
+    .replace(/\\\//g, '/')
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\"/g, '"')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function ymExtractEmbeddedJsonMeta(html, pageUrl) {
-  const result = { cover: '', genres: [], tags: [], author: '', year: '', status: '', mediaType: '', totalChapters: 0 };
+  const result = { cover: '', description: '', genres: [], tags: [], author: '', year: '', status: '', mediaType: '', totalChapters: 0 };
   if (!html || typeof html !== 'string') return result;
 
-  // Ищем вертикальную обложку в JSON-гидратации (Next.js / Nuxt / inline JSON)
-  const coverRe = /"(?:cover|cover_url|coverUrl|poster|poster_url|posterUrl|vertical_cover|image_url)"\s*:\s*"((?:https?:\\?\/\\?\/|\/)[^"\\]+\.(?:jpe?g|png|webp)(?:\?[^"\\]*)?)"/gi;
+  // Разворачиваем двойное экранирование Next.js App Router (self.__next_f.push([1, "..."]))
+  const normalized = html
+    .replace(/\\\\"/g, '"')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\\//g, '/')
+    .replace(/\\\//g, '/')
+    .replace(/\\u002F/gi, '/');
+
+  // 1. Вертикальная обложка из JSON-гидратации
+  const coverRe = /"(?:cover|cover_url|coverUrl|poster|poster_url|posterUrl|vertical_cover|image_url|imageUrl)"\s*:\s*"((?:https?:\/\/|\/)[^"\\]+\.(?:jpe?g|png|webp)(?:\?[^"\\]*)?)"/gi;
   let cm;
-  while ((cm = coverRe.exec(html)) !== null) {
-    const raw = cm[1].replace(/\\\//g, '/').replace(/\\u002F/gi, '/');
-    const abs = ymToAbsUrl(pageUrl, raw);
+  while ((cm = coverRe.exec(normalized)) !== null) {
+    const abs = ymToAbsUrl(pageUrl, cm[1]);
     if (abs && ymIsValidCoverCandidate(abs, pageUrl)) {
       result.cover = abs;
       break;
     }
   }
 
-  // Извлекаем массивы жанров/тегов из JSON-гидратации, если есть
+  // 2. Описание тайтла из JSON-гидратации
+  const descRe = /"(?:description|synopsis|summary|about|rus_description|description_ru)"\s*:\s*"([^"]{20,3000})"/gi;
+  let dm;
+  while ((dm = descRe.exec(normalized)) !== null) {
+    const decoded = ymDecodeJsonString(dm[1]);
+    if (decoded.length >= 20 && /[а-яА-ЯёЁ]/.test(decoded) && !/читать.*онлайн.*бесплатно/i.test(decoded)) {
+      result.description = decoded;
+      break;
+    }
+  }
+
+  // 3. Жанры и теги из JSON-гидратации
   const extractNamedArray = (fieldRegex, targetArr, maxLen) => {
-    const m = html.match(fieldRegex);
+    const m = normalized.match(fieldRegex);
     if (!m) return;
     const block = m[1];
-    const nameRe = /"(?:name|title|label|ru|name_ru)"\s*:\s*"([^"\\]{2,45})"/gi;
+    const nameRe = /"(?:name|title|label|ru|name_ru|rus_name)"\s*:\s*"([^"\\]{2,45})"/gi;
     let nm;
     while ((nm = nameRe.exec(block)) !== null && targetArr.length < maxLen) {
-      const val = nm[1].replace(/^#/, '').trim();
+      const val = ymDecodeJsonString(nm[1]).replace(/^#/, '').trim();
       if (val && !targetArr.includes(val)) targetArr.push(val);
     }
     if (targetArr.length === 0) {
       const strRe = /"([^"\\]{2,40})"/g;
       let sm;
       while ((sm = strRe.exec(block)) !== null && targetArr.length < maxLen) {
-        const val = sm[1].replace(/^#/, '').trim();
-        if (val && !/^(id|slug|name|title|type|url)$/i.test(val) && !targetArr.includes(val)) targetArr.push(val);
+        const val = ymDecodeJsonString(sm[1]).replace(/^#/, '').trim();
+        if (val && !/^(id|slug|name|title|type|url|genre|tag)$/i.test(val) && !targetArr.includes(val)) targetArr.push(val);
       }
     }
   };
 
-  extractNamedArray(/"genres"\s*:\s*\[([^\]]{2,3500})\]/i, result.genres, 20);
-  extractNamedArray(/"tags"\s*:\s*\[([^\]]{2,3500})\]/i, result.tags, 25);
+  extractNamedArray(/"genres"\s*:\s*\[([^\]]{2,4500})\]/i, result.genres, 20);
+  extractNamedArray(/"tags"\s*:\s*\[([^\]]{2,4500})\]/i, result.tags, 25);
 
-  const yearM = html.match(/"(?:release_year|releaseYear|year)"\s*:\s*"?(19[7-9]\d|20[0-3]\d)"?/i);
+  const yearM = normalized.match(/"(?:release_year|releaseYear|year|issue_year)"\s*:\s*"?(19[7-9]\d|20[0-3]\d)"?/i);
   if (yearM) result.year = yearM[1];
 
-  const chCountM = html.match(/"(?:chapters_count|chaptersCount|total_chapters|totalChapters)"\s*:\s*(\d{1,5})/i);
+  const chCountM = normalized.match(/"(?:chapters_count|chaptersCount|total_chapters|totalChapters)"\s*:\s*(\d{1,5})/i);
   if (chCountM) result.totalChapters = Number(chCountM[1]) || 0;
 
   return result;
+}
+
+function ymExtractDescriptionFromDom($) {
+  // 1. Явный блок после заголовка «Описание» (как на yamiko.me)
+  let found = '';
+  $('h1, h2, h3, h4, div, span, p').each((_, el) => {
+    if (found) return;
+    const ownText = $(el).clone().children().remove().end().text().replace(/\s+/g, ' ').trim();
+    if (/^описание$/i.test(ownText)) {
+      const nextText = $(el).next().text().replace(/\s+/g, ' ').trim();
+      if (nextText && nextText.length >= 20) {
+        found = nextText;
+        return;
+      }
+      const parentClone = $(el).parent().clone();
+      parentClone.find('h1, h2, h3, h4').first().remove();
+      const parentText = parentClone.text().replace(/\s+/g, ' ').trim();
+      if (parentText && parentText.length >= 20) {
+        found = parentText;
+      }
+    }
+  });
+  if (found) return found.slice(0, 2500);
+
+  // 2. Классические селекторы
+  const selText = $('[class*="description"], [class*="synopsis"], [itemprop="description"], [class*="summary"], [class*="about"]').first().text().replace(/\s+/g, ' ').trim();
+  if (selText && selText.length >= 15) return selText.slice(0, 2500);
+
+  return ($('meta[property="og:description"]').attr('content') || $('meta[name="description"]').attr('content') || '').replace(/\s+/g, ' ').trim().slice(0, 2500);
 }
 
 function ymExtractGenresAndTagsFromDom($) {
@@ -3593,6 +3697,9 @@ function ymExtractImageTokensFromText(text) {
     .split('&amp;').join('&')
     .split('\\u002F').join('/')
     .split('\u002F').join('/')
+    .split('\\"').join('"')
+    .split('\"').join('"')
+    .split('\\\\/').join('/')
     .split('\\/').join('/');
 
   const tokenRe = /(?:https?:\/\/|\/)[^"'\s<>\\]+\.(?:jpe?g|png|webp)(?:\?[^"'\s<>\\]*)?/gi;
@@ -3682,9 +3789,10 @@ function ymFilterDominantPagePrefix(urls) {
   const getDirPrefix = (u) => {
     try {
       const parsed = new URL(u);
+      const rootHost = parsed.hostname.replace(/^[a-z0-9-]+\.(?=[a-z0-9-]+\.[a-z]{2,}$)/i, '');
       const parts = parsed.pathname.split('/').filter(Boolean);
-      if (parts.length <= 1) return parsed.origin;
-      return `${parsed.origin}/${parts.slice(0, -1).join('/')}`;
+      if (parts.length <= 1) return rootHost;
+      return `${rootHost}/${parts.slice(0, -1).join('/')}`;
     } catch {
       return '';
     }
@@ -3776,11 +3884,9 @@ async function ymParseChapterImages(chapterUrl, excludeCoverUrl = '') {
     ymCollectUrlsFromAnyValue($(el).attr('srcset') || $(el).attr('data-srcset') || '', chapterUrl, candidateSet);
   });
 
+  // ВСЕГДА сканируем body HTML и встроенные JSON/script данные (в SPA/Next.js в DOM часто только 2 первые <img>, а остальные 30+ в скриптах)
   const bodyOnlyHtml = html.replace(/<head[\s\S]*?<\/head>/gi, '');
-  const domFiltered = Array.from(candidateSet).filter((u) => !shouldSkipUrl(u));
-  if (domFiltered.length < 2) {
-    ymCollectUrlsFromAnyValue(bodyOnlyHtml, chapterUrl, candidateSet);
-  }
+  ymCollectUrlsFromAnyValue(bodyOnlyHtml, chapterUrl, candidateSet);
 
   const images = [];
   for (const abs of candidateSet) {
@@ -3977,7 +4083,7 @@ async function ymSaveAndSyncChapter(mangaId, mangaTitle, chapterSeq, chapterTitl
   const realCount = countRes.rows[0] ? Number(countRes.rows[0].chapters_count || 0) : undefined;
 
   await syncMangaAndChapterToSupabaseGateway(
-    realCount !== undefined ? { id: String(mangaId), title: mangaTitle, chapters_count: realCount } : null,
+    realCount !== undefined ? { id: String(mangaId), chapters_count: realCount, _partialUpdate: true } : null,
     {
       manga_id: String(mangaId),
       chapter_number: Number(chapterSeq),
@@ -4452,18 +4558,18 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     .trim();
   if (!title || title.length < 2) return null;
 
-  const description = mangaHubNormalizeText(
-    $('[class*="description"], [class*="synopsis"], [itemprop="description"], [class*="summary"], [class*="about"]').first().text()
-    || $('meta[property="og:description"]').attr('content')
-    || $('meta[name="description"]').attr('content')
-    || ''
-  );
-
   // Точная вертикальная обложка (исключая og:image промо-баннер Ямико)
   const cover = ymExtractBestCoverFromDom($, html, pageUrl, title);
 
-  // Точные Жанры и Теги (с поддержкой раздела «Жанры и теги» и JSON-гидратации)
+  // Точные Жанры, Теги и Описание (с поддержкой раздела «Описание», «Жанры и теги» и JSON-гидратации)
   const embedded = ymExtractEmbeddedJsonMeta(html, pageUrl);
+  const domDesc = ymExtractDescriptionFromDom($);
+  const description = mangaHubNormalizeText(
+    (domDesc && domDesc.length >= 20 ? domDesc : '')
+    || embedded.description
+    || domDesc
+    || ''
+  );
   const domGT = ymExtractGenresAndTagsFromDom($);
   const genres = domGT.genres.length > 0 ? domGT.genres : embedded.genres;
   const tags = domGT.tags.length > 0 ? domGT.tags : embedded.tags;
@@ -4709,12 +4815,9 @@ async function mangaHubExtractChapterPageImages(chapterUrl, excludeCoverUrl = ''
     ymCollectUrlsFromAnyValue($(el).attr('srcset') || $(el).attr('data-srcset') || '', finalUrl, candidateSet);
   });
 
-  // 4. Fallback по JSON/script только внутри <body> (без <head>)
+  // 4. ВСЕГДА сканируем JSON/script внутри <body> (без <head>), чтобы собрать ВСЕ страницы (30+), а не только первые 2 <img> из SSR
   const bodyOnlyHtml = html.replace(/<head[\s\S]*?<\/head>/gi, '');
-  const filteredDom = Array.from(candidateSet).filter(u => !shouldSkipUrl(u));
-  if (filteredDom.length < 2) {
-    ymCollectUrlsFromAnyValue(bodyOnlyHtml, finalUrl, candidateSet);
-  }
+  ymCollectUrlsFromAnyValue(bodyOnlyHtml, finalUrl, candidateSet);
 
   const images = [];
   for (const abs of candidateSet) {
@@ -5112,7 +5215,7 @@ async function mangaHubSaveChapterToDbAndSupabase(mangaId, mangaTitle, chapterSe
   const realCount = countRes.rows[0] ? Number(countRes.rows[0].chapters_count || 0) : undefined;
 
   await syncMangaAndChapterToSupabaseGateway(
-    realCount !== undefined ? { id: String(mangaId), title: mangaTitle, chapters_count: realCount } : null,
+    realCount !== undefined ? { id: String(mangaId), chapters_count: realCount, _partialUpdate: true } : null,
     {
       manga_id: String(mangaId),
       chapter_number: Number(chapterSeq),
