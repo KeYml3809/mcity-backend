@@ -2454,8 +2454,13 @@ app.post('/api/db/query', async (req, res) => {
 
 async function ensureVkMangaAndChaptersSchema() {
   try {
-    await pool.query(` CREATE TABLE IF NOT EXISTS public.mangas ( id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT DEFAULT '', cover TEXT DEFAULT '', description TEXT DEFAULT '', status TEXT DEFAULT 'Онгоинг', is_hidden BOOLEAN DEFAULT FALSE, tags JSONB DEFAULT '[]'::jsonb, chapters_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW() ) `);
+    await pool.query(` CREATE TABLE IF NOT EXISTS public.mangas ( id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT DEFAULT '', cover TEXT DEFAULT '', description TEXT DEFAULT '', status TEXT DEFAULT 'Онгоинг', is_hidden BOOLEAN DEFAULT FALSE, tags TEXT[] DEFAULT '{}'::text[], chapters_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW() ) `);
     await pool.query(`ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'Онгоинг'`).catch(() => {});
+    await pool.query(`ALTER TABLE public.mangas ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT '{}'::text[]`).catch(() => {});
+    const mangaTagsType = await pool.query(`SELECT udt_name FROM information_schema.columns WHERE table_schema='public' AND table_name='mangas' AND column_name='tags'`);
+    if (mangaTagsType.rows[0]?.udt_name === '_jsonb') {
+      await pool.query(`ALTER TABLE public.mangas ALTER COLUMN tags TYPE TEXT[] USING ARRAY(SELECT jsonb_array_elements_text(COALESCE(tags,'[]'::jsonb)))`);
+    }
     await pool.query(` CREATE TABLE IF NOT EXISTS public.chapters ( id BIGSERIAL PRIMARY KEY, manga_id TEXT NOT NULL, chapter_number INTEGER NOT NULL, title TEXT NOT NULL, pages JSONB DEFAULT '[]'::jsonb, source_library TEXT DEFAULT 'VK Article', created_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE (manga_id, chapter_number) ) `);
     await pool.query(`ALTER TABLE public.chapters ADD COLUMN IF NOT EXISTS source_library TEXT DEFAULT 'VK Article'`).catch(() => {});
   } catch (err) {
@@ -4526,9 +4531,9 @@ app.post('/api/manga-hub/import-selected',async(req,res)=>{
         const key=mangaHubNormalizeKey(x.title);
         const existing=await pool.query('SELECT id,title FROM public.mangas WHERE lower(title)=lower($1) LIMIT 1',[x.title]);
         const id=existing.rows[0]?.id||'mh_'+crypto.createHash('sha1').update(key).digest('hex').slice(0,16);
-        await pool.query(`INSERT INTO public.mangas(id,title,author,cover,description,status,is_hidden,tags,chapters_count) VALUES($1,$2,$3,$4,$5,$6,FALSE,$7::jsonb,$8)
+        await pool.query(`INSERT INTO public.mangas(id,title,author,cover,description,status,is_hidden,tags,chapters_count) VALUES($1,$2,$3,$4,$5,$6,FALSE,$7::text[],$8)
         ON CONFLICT(id) DO UPDATE SET cover=COALESCE(NULLIF(EXCLUDED.cover,''),mangas.cover),author=COALESCE(NULLIF(EXCLUDED.author,''),mangas.author),description=COALESCE(NULLIF(EXCLUDED.description,''),mangas.description),status=CASE WHEN EXCLUDED.status<>'Неизвестно' THEN EXCLUDED.status ELSE mangas.status END,chapters_count=GREATEST(mangas.chapters_count,EXCLUDED.chapters_count),is_hidden=FALSE`,
-        [id,x.title,x.author,x.cover,x.description,x.manga_status||'Неизвестно',JSON.stringify(Array.isArray(x.tags)?x.tags:[]),Number(x.total_chapters)||0]);
+        [id,x.title,x.author,x.cover,x.description,x.manga_status||'Неизвестно',Array.isArray(x.tags)?x.tags:[],Number(x.total_chapters)||0]);
         if (x.chapter_url) {
           const chapterKey = x.chapter_number == null ? (mangaHubNormalizeKey(x.chapter) || x.fingerprint) : String(x.chapter_number);
           await pool.query(
