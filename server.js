@@ -4153,9 +4153,18 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     const key = chapterNumber !== null ? `n:${chapterNumber}` : href;
     if (!chapterMap.has(key)) chapterMap.set(key, { chapter: chapterTitle, chapterNumber, chapterUrl: href });
   });
-  const chapters = Array.from(chapterMap.values()).slice(0, 150);
+  const chapters = Array.from(chapterMap.values()).sort((a,b) => {
+    if (a.chapterNumber == null && b.chapterNumber == null) return a.chapter.localeCompare(b.chapter, 'ru');
+    if (a.chapterNumber == null) return 1;
+    if (b.chapterNumber == null) return -1;
+    return a.chapterNumber - b.chapterNumber;
+  }).slice(0, 500);
+  const statusText = mangaHubNormalizeText($('body').text());
+  const status = /заверш[её]н|completed|finished|полностью заверш/i.test(statusText) ? 'completed'
+    : /онгоинг|продолжается|ongoing|выпускается|в процессе/i.test(statusText) ? 'ongoing' : 'unknown';
   return {
     title,
+    status,
     author,
     cover: cover || '',
     description,
@@ -4193,8 +4202,9 @@ async function mangaHubGetSourcePages(source) {
   if (!root) throw new Error('Некорректный URL источника');
   const candidates = [root];
   const host = new URL(root).hostname;
-  if (host.includes('yamiko')) candidates.push(mangaHubSafeUrl('/catalog', root));
-  if (host.includes('mangahub')) candidates.push(mangaHubSafeUrl('/catalog', root));
+  if (host.includes('yamiko')) candidates.push(...['/catalog','/manga','/updates'].map(p => mangaHubSafeUrl(p, root)));
+  if (host.includes('mangahub')) candidates.push(...['/catalog','/updates','/titles'].map(p => mangaHubSafeUrl(p, root)));
+  if (host.includes('mangashi')) candidates.push(...['/manga','/catalog','/updates'].map(p => mangaHubSafeUrl(p, root)));
   return Array.from(new Set(candidates.filter(Boolean)));
 }
 
@@ -4205,7 +4215,7 @@ async function mangaHubScanSources(sources, options = {}) {
   const results = [];
   const errors = [];
   const seenTitles = new Set();
-  const maxDetails = Math.max(1, Math.min(8, Number(options.maxDetails) || 5));
+  const maxDetails = Math.max(1, Math.min(40, Number(options.maxDetails) || 20));
   try {
     for (const source of (Array.isArray(sources) ? sources : []).slice(0, 8)) {
       if (source && source.enabled === false) continue;
@@ -4248,7 +4258,7 @@ async function mangaHubScanSources(sources, options = {}) {
                   chapterNumber: ch.chapterNumber,
                   chapterUrl: ch.chapterUrl,
                   status: ch.chapter ? 'new_chapter' : 'title_found',
-                  fingerprint: `${item.sourceUrl}|${ch.chapterNumber ?? ch.chapter ?? 'title'}`,
+                  fingerprint: `${titleKey}|${ch.chapterNumber ?? (mangaHubNormalizeKey(ch.chapter) || 'title')}`,
                   detectedAt: new Date().toISOString(),
                 });
               }
@@ -4392,7 +4402,7 @@ app.post('/api/manga-hub/scan-now',async(_req,res)=>{
     await ensureMangaHubTables();
     const q=await pool.query("SELECT * FROM public.manga_hub_sources WHERE enabled=TRUE ORDER BY priority LIMIT 8");
     if(!q.rows.length)return res.status(400).json({success:false,error:'Нет включённых источников'});
-    const result=await mangaHubScanSources(q.rows,{maxDetails:8});
+    const result=await mangaHubScanSources(q.rows,{maxDetails:30});
     let saved=0;
     for(const x of result.items||[]){
       const fp=String(x.fingerprint||[x.sourceUrl,x.chapterNumber??x.chapter??'title'].join('|'));
@@ -4422,14 +4432,14 @@ app.post('/api/manga-hub/import-selected',async(req,res)=>{
         const key=mangaHubNormalizeKey(x.title);
         const existing=await pool.query('SELECT id,title FROM public.mangas WHERE lower(title)=lower($1) LIMIT 1',[x.title]);
         const id=existing.rows[0]?.id||'mh_'+crypto.createHash('sha1').update(key).digest('hex').slice(0,16);
-        await pool.query(`INSERT INTO public.mangas(id,title,author,cover,description,is_hidden,tags,chapters_count) VALUES($1,$2,$3,$4,$5,FALSE,$6::text[],0)
+        await pool.query(`INSERT INTO public.mangas(id,title,author,cover,description,is_hidden,tags,chapters_count) VALUES($1,$2,$3,$4,$5,FALSE,$6::jsonb,0)
         ON CONFLICT(id) DO UPDATE SET cover=COALESCE(NULLIF(EXCLUDED.cover,''),mangas.cover),author=COALESCE(NULLIF(EXCLUDED.author,''),mangas.author),description=COALESCE(NULLIF(EXCLUDED.description,''),mangas.description),is_hidden=FALSE`,
-        [id,x.title,x.author,x.cover,x.description,Array.isArray(x.tags)?x.tags:[]]);
+        [id,x.title,x.author,x.cover,x.description,JSON.stringify(Array.isArray(x.tags)?x.tags:[])]);
         await pool.query("UPDATE public.manga_hub_queue SET status='done',last_error=NULL WHERE fingerprint=$1",[x.fingerprint]);
         imported.push({id,title:x.title,cover:x.cover});
       }catch(e){errors.push({title:x.title,error:e.message});await pool.query("UPDATE public.manga_hub_queue SET status='error',last_error=$1 WHERE fingerprint=$2",[e.message,x.fingerprint]);}
     }
-    res.json({success:true,imported,errors});
+    res.json({success:true,processed:q.rows.length,imported,errors});
   }catch(e){console.error(e);res.status(500).json({success:false,error:e.message});}
 });
 
