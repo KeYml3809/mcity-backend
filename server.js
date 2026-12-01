@@ -4079,6 +4079,15 @@ function mangaHubSafeUrl(raw, base) {
   } catch (_) { return null; }
 }
 
+function mangaHubSafeAssetUrl(raw, base) {
+  try {
+    const u = new URL(String(raw || ''), base || undefined);
+    if (!['https:', 'http:'].includes(u.protocol)) return '';
+    if (u.username || u.password) return '';
+    return u.toString();
+  } catch (_) { return ''; }
+}
+
 function mangaHubNormalizeText(value) {
   return String(value || '').replace(/\s+/g, ' ').trim();
 }
@@ -4136,7 +4145,7 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
   if (!title || title.length < 2) return null;
   const description = mangaHubNormalizeText($('[class*="description"], [class*="synopsis"], [itemprop="description"]').first().text() || $('meta[property="og:description"]').attr('content') || '');
   const coverRaw = $('meta[property="og:image"]').attr('content') || $('[class*="cover"] img, [class*="poster"] img').first().attr('data-src') || $('[class*="cover"] img, [class*="poster"] img').first().attr('src') || '';
-  const cover = coverRaw ? mangaHubSafeUrl(coverRaw, pageUrl) : '';
+  const cover = coverRaw ? mangaHubSafeAssetUrl(coverRaw, pageUrl) : '';
   const author = mangaHubNormalizeText($('[class*="author"], [itemprop="author"]').first().text()) || '';
   const tags = [];
   $('[class*="genre"] a, [class*="tag"] a, a[href*="genre"], a[href*="tag"]').each((_, el) => {
@@ -4176,7 +4185,7 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     : /онгоинг|продолжается|ongoing|выпускается|в процессе/i.test(statusText) ? 'Онгоинг' : 'Неизвестно';
   const totalMatch = statusText.match(/(\d{1,5})\s*(?:глав(?:а|ы)?|chapters?)/i);
   const highestChapter = chapters.reduce((max,ch) => ch.chapterNumber == null ? max : Math.max(max,ch.chapterNumber), 0);
-  const totalChapters = totalMatch ? Number(totalMatch[1]) : Math.max(chapters.length, Math.ceil(highestChapter));
+  const totalChapters = totalMatch ? Number(totalMatch[1]) : (highestChapter > 0 ? Math.max(chapters.length, Math.ceil(highestChapter)) : (chapters.length > 1 ? chapters.length : 0));
   return {
     title,
     totalChapters,
@@ -4193,7 +4202,8 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
 }
 
 async function mangaHubExpandChapterList(item, options = {}) {
-  if (!item || !Array.isArray(item.chapters) || !item.chapters.length) return item;
+  if (!item) return item;
+  if (!Array.isArray(item.chapters)) item.chapters = [];
   const host = (() => { try { return new URL(item.sourceUrl).hostname; } catch (_) { return ''; } })();
   if (!host.includes('yamiko') && !host.includes('mangashi') && !host.includes('mangahub')) return item;
   const knownTotal = Number(item.totalChapters) || 0;
@@ -4258,7 +4268,7 @@ async function mangaHubGetSourcePages(source) {
   const host = new URL(root).hostname;
   if (host.includes('yamiko')) candidates.push(...['/catalog','/manga','/updates'].map(p => mangaHubSafeUrl(p, root)));
   if (host.includes('mangahub')) candidates.push(...['/explore','/explore?page=2','/explore?page=3','/updates'].map(p => mangaHubSafeUrl(p, root)));
-  if (host.includes('mangashi')) candidates.push(...['/manga','/catalog','/updates'].map(p => mangaHubSafeUrl(p, root)));
+  if (host.includes('mangashi')) candidates.push(...['/manga','/catalog','/updates','/popular'].map(p => mangaHubSafeUrl(p, root)));
   return Array.from(new Set(candidates.filter(Boolean)));
 }
 
@@ -4294,7 +4304,7 @@ async function mangaHubScanSources(sources, options = {}) {
             const fetched = await mangaHubFetchHtml(candidate.url);
             let item = mangaHubExtractMangaFromPage(fetched.html, fetched.url, sourceName);
             if (!item) continue;
-            item = await mangaHubExpandChapterList(item, { maxChapterPages: 1 });
+            item = await mangaHubExpandChapterList(item, { maxChapterPages: Number(options.maxChapterPages) || 12 });
             const titleKey = mangaHubNormalizeKey(item.title);
             if (titleKey && !seenTitles.has(`${sourceName}:${titleKey}`)) {
               seenTitles.add(`${sourceName}:${titleKey}`);
