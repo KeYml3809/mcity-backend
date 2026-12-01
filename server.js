@@ -4505,6 +4505,10 @@ app.post('/api/manga-hub/import-selected',async(req,res)=>{
             [id,chapterKey,x.chapter || '',x.chapter_number ?? null,x.source_name || '',x.source_url,x.chapter_url]
           );
         }
+        await pool.query(
+          'UPDATE public.mangas SET chapters_count=GREATEST(chapters_count,$2) WHERE id=$1',
+          [id, Number(x.total_chapters) || 0]
+        );
         await pool.query("UPDATE public.manga_hub_queue SET status='done',last_error=NULL WHERE fingerprint=$1",[x.fingerprint]);
         imported.push({id,title:x.title,cover:x.cover});
       }catch(e){errors.push({title:x.title,error:e.message});await pool.query("UPDATE public.manga_hub_queue SET status='error',last_error=$1 WHERE fingerprint=$2",[e.message,x.fingerprint]);}
@@ -4585,6 +4589,22 @@ if (String(process.env.MANGA_HUB_AUTO_SCAN || 'true').trim().toLowerCase() !== '
     if (typeof timer.unref === 'function') timer.unref();
   }, 12_000);
 }
+
+app.get('/api/manga-hub/manga/:mangaId/chapter-links', async (req,res) => {
+  try {
+    await ensureMangaHubTables();
+    const q = await pool.query(
+      `SELECT chapter_label,chapter_number,source_name,source_url,chapter_url,last_seen_at
+       FROM public.manga_hub_chapter_links WHERE manga_id=$1
+       ORDER BY chapter_number ASC NULLS LAST, chapter_label ASC`,
+      [String(req.params.mangaId || '')]
+    );
+    return res.json({ success:true, chapters:q.rows, count:q.rows.length });
+  } catch (e) {
+    console.error('GET manga-hub chapter links:',e);
+    return res.status(500).json({success:false,error:e.message || 'Ошибка загрузки ссылок на главы'});
+  }
+});
 
 // --- JSON 404 для всех неизвестных /api/* маршрутов ---
 app.use('/api', (_req, res) => {
