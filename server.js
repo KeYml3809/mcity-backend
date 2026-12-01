@@ -4738,16 +4738,34 @@ app.post('/api/manga-hub/import-selected', async (req, res) => {
 
     const imported = [];
     const errors = [];
-    const catalog = await pool.query('SELECT id,title,author,cover,description,tags,chapters_count FROM public.mangas');
-    const byTitle = new Map(catalog.rows.map(m => [mangaHubNormalizeKey(m.title), m]).filter(x => x[0]));
+    const catalog = await pool.query('SELECT * FROM public.mangas');
+    const byTitle = new Map();
+    for (const m of catalog.rows) {
+      const values = [m.title, m.original_title, m.originalTitle, m.alt_title, m.alt_titles, m.alternative_titles, m.other_names];
+      for (const value of values) {
+        const candidates = Array.isArray(value) ? value : (typeof value === 'string' ? value.split(/[|;,]+/) : []);
+        for (const candidate of candidates) {
+          const k = mangaHubNormalizeKey(candidate);
+          if (k && !byTitle.has(k)) byTitle.set(k, m);
+        }
+      }
+    }
+    const aliasRows = await pool.query('SELECT normalized_alias,manga_id FROM public.manga_hub_catalog_aliases');
+    const mangaById = new Map(catalog.rows.map(m => [String(m.id), m]));
+    for (const alias of aliasRows.rows) {
+      const linked = mangaById.get(String(alias.manga_id));
+      if (linked && alias.normalized_alias) byTitle.set(alias.normalized_alias, linked);
+    }
     const handled = new Set();
 
     for (const row of rows) {
       try {
         let meta = row.metadata || {};
         if (typeof meta === 'string') { try { meta = JSON.parse(meta); } catch (_) { meta = {}; } }
+        const aliasNames = [row.title, ...(Array.isArray(meta.altTitles) ? meta.altTitles : [])];
+        const aliasKeys = aliasNames.map(mangaHubNormalizeKey).filter(Boolean);
         const key = mangaHubNormalizeKey(row.title);
-        let manga = byTitle.get(key);
+        let manga = aliasKeys.map(k => byTitle.get(k)).find(Boolean) || null;
         if (!manga) {
           const id = 'mh_' + crypto.createHash('sha1').update(key || row.source_url).digest('hex').slice(0, 16);
           const tags = Array.isArray(meta.tags) ? meta.tags.map(x => String(x).trim()).filter(Boolean).slice(0, 30) : [];
@@ -4775,7 +4793,17 @@ app.post('/api/manga-hub/import-selected', async (req, res) => {
             );
           }
           manga = inserted.rows[0] || { id, title: row.title };
-          byTitle.set(key, manga);
+        }
+        for (const aliasName of aliasNames) {
+          const aliasKey = mangaHubNormalizeKey(aliasName);
+          if (!aliasKey) continue;
+          await pool.query(
+            `INSERT INTO public.manga_hub_catalog_aliases(normalized_alias,alias,manga_id)
+             VALUES($1,$2,$3)
+             ON CONFLICT(normalized_alias) DO UPDATE SET alias=EXCLUDED.alias,manga_id=EXCLUDED.manga_id`,
+            [aliasKey, String(aliasName).slice(0, 250), String(manga.id)]
+          );
+          byTitle.set(aliasKey, manga);
         }
         if (!handled.has(String(manga.id))) {
           handled.add(String(manga.id));
