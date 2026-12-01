@@ -4355,6 +4355,15 @@ async function ensureMangaHubTables() {
     );
     CREATE INDEX IF NOT EXISTS manga_hub_queue_status_idx
       ON public.manga_hub_queue(status, priority DESC, last_seen_at DESC);
+    CREATE TABLE IF NOT EXISTS public.manga_hub_chapter_links (
+      id BIGSERIAL PRIMARY KEY, manga_id TEXT NOT NULL, chapter_key TEXT NOT NULL,
+      chapter_label TEXT NOT NULL DEFAULT '', chapter_number NUMERIC,
+      source_name TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL,
+      chapter_url TEXT NOT NULL, last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE(manga_id, chapter_key, chapter_url)
+    );
+    CREATE INDEX IF NOT EXISTS manga_hub_chapter_links_manga_idx
+      ON public.manga_hub_chapter_links(manga_id, chapter_number);
   `).catch(e => { mangaHubDbInit = null; throw e; });
   await mangaHubDbInit;
 }
@@ -4362,17 +4371,14 @@ function mangaHubSourceId(url) { return 'src_' + crypto.createHash('sha1').updat
 app.get('/api/manga-hub/sources', async (_req,res) => {
   try {
     await ensureMangaHubTables();
-    let q = await pool.query('SELECT * FROM public.manga_hub_sources ORDER BY priority,name');
-    if (!q.rows.length) {
-      const defaults = [
-        ['Yamiko','https://yamiko.me/'],['MangaHub','https://mangahub.ru/'],['MangaShi','https://mangashi.org/']
-      ];
-      for (const [name,url] of defaults) await pool.query(
-        'INSERT INTO public.manga_hub_sources(id,name,url) VALUES($1,$2,$3) ON CONFLICT(url) DO NOTHING',
-        [mangaHubSourceId(url),name,url]
-      );
-      q = await pool.query('SELECT * FROM public.manga_hub_sources ORDER BY priority,name');
-    }
+    const defaults = [
+      ['Yamiko','https://yamiko.me/'],['MangaHub','https://mangahub.ru/'],['MangaShi','https://mangashi.org/']
+    ];
+    for (const [name,url] of defaults) await pool.query(
+      'INSERT INTO public.manga_hub_sources(id,name,url) VALUES($1,$2,$3) ON CONFLICT(url) DO NOTHING',
+      [mangaHubSourceId(url),name,url]
+    );
+    const q = await pool.query('SELECT * FROM public.manga_hub_sources ORDER BY priority,name');
     res.json({success:true,sources:q.rows});
   } catch(e) { console.error(e); res.status(500).json({success:false,error:e.message}); }
 });
@@ -4423,6 +4429,7 @@ app.patch('/api/manga-hub/queue/priority',async(req,res)=>{
 app.post('/api/manga-hub/import-selected',async(req,res)=>{
   try{
     await ensureMangaHubTables();
+    await ensureVkMangaAndChaptersSchema();
     const fps=Array.isArray(req.body?.fingerprints)?req.body.fingerprints.map(String).slice(0,100):[];
     if(!fps.length)return res.status(400).json({success:false,error:'Не выбраны тайтлы'});
     const q=await pool.query('SELECT * FROM public.manga_hub_queue WHERE fingerprint=ANY($1::text[])',[fps]);
@@ -4435,6 +4442,17 @@ app.post('/api/manga-hub/import-selected',async(req,res)=>{
         await pool.query(`INSERT INTO public.mangas(id,title,author,cover,description,is_hidden,tags,chapters_count) VALUES($1,$2,$3,$4,$5,FALSE,$6::jsonb,0)
         ON CONFLICT(id) DO UPDATE SET cover=COALESCE(NULLIF(EXCLUDED.cover,''),mangas.cover),author=COALESCE(NULLIF(EXCLUDED.author,''),mangas.author),description=COALESCE(NULLIF(EXCLUDED.description,''),mangas.description),is_hidden=FALSE`,
         [id,x.title,x.author,x.cover,x.description,JSON.stringify(Array.isArray(x.tags)?x.tags:[])]);
+        if (x.chapter_url) {
+          const chapterKey = x.chapter_number == null ? (mangaHubNormalizeKey(x.chapter) || x.fingerprint) : String(x.chapter_number);
+          await pool.query(
+            `INSERT INTO public.manga_hub_chapter_links(manga_id,chapter_key,chapter_label,chapter_number,source_name,source_url,chapter_url)
+             VALUES($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT(manga_id,chapter_key,chapter_url) DO UPDATE SET
+               chapter_label=EXCLUDED.chapter_label,source_name=EXCLUDED.source_name,
+               source_url=EXCLUDED.source_url,last_seen_at=NOW()`,
+            [id,chapterKey,x.chapter || '',x.chapter_number ?? null,x.source_name || '',x.source_url,x.chapter_url]
+          );
+        }
         await pool.query("UPDATE public.manga_hub_queue SET status='done',last_error=NULL WHERE fingerprint=$1",[x.fingerprint]);
         imported.push({id,title:x.title,cover:x.cover});
       }catch(e){errors.push({title:x.title,error:e.message});await pool.query("UPDATE public.manga_hub_queue SET status='error',last_error=$1 WHERE fingerprint=$2",[e.message,x.fingerprint]);}
