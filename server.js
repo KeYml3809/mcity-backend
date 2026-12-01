@@ -28,23 +28,9 @@ app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
-pool.query(`
-  CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    url TEXT,
-    type TEXT,
-    updated_at TIMESTAMPTZ DEFAULT NOW()
-  )
-`).catch((err) => console.error('Ошибка создания таблицы settings:', err));
+pool.query(` CREATE TABLE IF NOT EXISTS settings ( key TEXT PRIMARY KEY, url TEXT, type TEXT, updated_at TIMESTAMPTZ DEFAULT NOW() ) `).catch((err) => console.error('Ошибка создания таблицы settings:', err));
 
-pool.query(`
-  CREATE TABLE IF NOT EXISTS public.shop_banner (
-    id text PRIMARY KEY DEFAULT 'active',
-    url text,
-    mime_type text NOT NULL DEFAULT 'image/gif',
-    updated_at timestamptz NOT NULL DEFAULT now()
-  )
-`).catch((err) => console.error('Ошибка создания таблицы shop_banner:', err));
+pool.query(` CREATE TABLE IF NOT EXISTS public.shop_banner ( id text PRIMARY KEY DEFAULT 'active', url text, mime_type text NOT NULL DEFAULT 'image/gif', updated_at timestamptz NOT NULL DEFAULT now() ) `).catch((err) => console.error('Ошибка создания таблицы shop_banner:', err));
 
 app.use('/uploads', express.static(uploadsRoot));
 
@@ -170,33 +156,12 @@ let friendsTablesReady = false;
 async function ensureFriendsTables() {
   if (friendsTablesReady) return;
   try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS public.friends (
-        id BIGSERIAL PRIMARY KEY,
-        user_id TEXT NOT NULL,
-        friend_id TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `);
+    await pool.query(` CREATE TABLE IF NOT EXISTS public.friends ( id BIGSERIAL PRIMARY KEY, user_id TEXT NOT NULL, friend_id TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW() ) `);
   } catch (e) {
     console.warn('ensureFriendsTables friends:', e.message || e);
   }
   try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS public.friend_requests (
-        id BIGSERIAL PRIMARY KEY,
-        sender_id TEXT NOT NULL,
-        sender_nickname TEXT DEFAULT 'Пользователь',
-        sender_avatar TEXT DEFAULT '',
-        sender_public_id TEXT DEFAULT '',
-        receiver_id TEXT NOT NULL,
-        receiver_nickname TEXT DEFAULT 'Пользователь',
-        receiver_avatar TEXT DEFAULT '',
-        receiver_public_id TEXT DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'pending',
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )
-    `);
+    await pool.query(` CREATE TABLE IF NOT EXISTS public.friend_requests ( id BIGSERIAL PRIMARY KEY, sender_id TEXT NOT NULL, sender_nickname TEXT DEFAULT 'Пользователь', sender_avatar TEXT DEFAULT '', sender_public_id TEXT DEFAULT '', receiver_id TEXT NOT NULL, receiver_nickname TEXT DEFAULT 'Пользователь', receiver_avatar TEXT DEFAULT '', receiver_public_id TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW() ) `);
   } catch (e) {
     console.warn('ensureFriendsTables friend_requests:', e.message || e);
   }
@@ -219,10 +184,7 @@ app.get('/api/friends', async (req, res) => {
     }
 
     const friendsRes = await pool.query(
-      `SELECT user_id, friend_id, created_at
-       FROM public.friends
-       WHERE user_id::text = $1 OR friend_id::text = $1
-       ORDER BY created_at DESC NULLS LAST`,
+      `SELECT user_id, friend_id, created_at FROM public.friends WHERE user_id::text = $1 OR friend_id::text = $1 ORDER BY created_at DESC NULLS LAST`,
       [userId]
     );
 
@@ -238,9 +200,7 @@ app.get('/api/friends', async (req, res) => {
 
     try {
       const acceptedReqRes = await pool.query(
-        `SELECT sender_id, receiver_id
-         FROM public.friend_requests
-         WHERE (sender_id::text = $1 OR receiver_id::text = $1) AND status = 'accepted'`,
+        `SELECT sender_id, receiver_id FROM public.friend_requests WHERE (sender_id::text = $1 OR receiver_id::text = $1) AND status = 'accepted'`,
         [userId]
       );
       for (const r of acceptedReqRes.rows) {
@@ -277,23 +237,13 @@ app.get('/api/friends', async (req, res) => {
     let outgoingRows = [];
     try {
       const incomingRes = await pool.query(
-        `SELECT id, sender_id, sender_nickname, sender_avatar, sender_public_id,
-                receiver_id, receiver_nickname, receiver_avatar, receiver_public_id,
-                status, created_at
-         FROM public.friend_requests
-         WHERE receiver_id::text = $1 AND status = 'pending'
-         ORDER BY created_at DESC NULLS LAST`,
+        `SELECT id, sender_id, sender_nickname, sender_avatar, sender_public_id, receiver_id, receiver_nickname, receiver_avatar, receiver_public_id, status, created_at FROM public.friend_requests WHERE receiver_id::text = $1 AND status = 'pending' ORDER BY created_at DESC NULLS LAST`,
         [userId]
       );
       incomingRows = incomingRes.rows || [];
 
       const outgoingRes = await pool.query(
-        `SELECT id, sender_id, sender_nickname, sender_avatar, sender_public_id,
-                receiver_id, receiver_nickname, receiver_avatar, receiver_public_id,
-                status, created_at
-         FROM public.friend_requests
-         WHERE sender_id::text = $1 AND status = 'pending'
-         ORDER BY created_at DESC NULLS LAST`,
+        `SELECT id, sender_id, sender_nickname, sender_avatar, sender_public_id, receiver_id, receiver_nickname, receiver_avatar, receiver_public_id, status, created_at FROM public.friend_requests WHERE sender_id::text = $1 AND status = 'pending' ORDER BY created_at DESC NULLS LAST`,
         [userId]
       );
       outgoingRows = outgoingRes.rows || [];
@@ -332,17 +282,13 @@ app.post('/api/friends/accept', async (req, res) => {
     }
 
     const existsRes = await pool.query(
-      `SELECT 1 FROM public.friends
-       WHERE (user_id::text = $1 AND friend_id::text = $2)
-          OR (user_id::text = $2 AND friend_id::text = $1)
-       LIMIT 1`,
+      `SELECT 1 FROM public.friends WHERE (user_id::text = $1 AND friend_id::text = $2) OR (user_id::text = $2 AND friend_id::text = $1) LIMIT 1`,
       [myId, friendId]
     );
 
     if (existsRes.rows.length === 0) {
       await pool.query(
-        `INSERT INTO public.friends (user_id, friend_id, created_at)
-         VALUES ($1, $2, NOW())`,
+        `INSERT INTO public.friends (user_id, friend_id, created_at) VALUES ($1, $2, NOW())`,
         [myId, friendId]
       );
     }
@@ -355,10 +301,7 @@ app.post('/api/friends/accept', async (req, res) => {
         );
       }
       await pool.query(
-        `UPDATE public.friend_requests
-         SET status = 'accepted'
-         WHERE (sender_id::text = $1 AND receiver_id::text = $2)
-            OR (sender_id::text = $2 AND receiver_id::text = $1)`,
+        `UPDATE public.friend_requests SET status = 'accepted' WHERE (sender_id::text = $1 AND receiver_id::text = $2) OR (sender_id::text = $2 AND receiver_id::text = $1)`,
         [friendId, myId]
       );
     } catch (e) {
@@ -388,17 +331,13 @@ app.delete('/api/friends/:targetId', async (req, res) => {
     }
 
     await pool.query(
-      `DELETE FROM public.friends
-       WHERE (user_id::text = $1 AND friend_id::text = $2)
-          OR (user_id::text = $2 AND friend_id::text = $1)`,
+      `DELETE FROM public.friends WHERE (user_id::text = $1 AND friend_id::text = $2) OR (user_id::text = $2 AND friend_id::text = $1)`,
       [myId, targetId]
     );
 
     try {
       await pool.query(
-        `DELETE FROM public.friend_requests
-         WHERE (sender_id::text = $1 AND receiver_id::text = $2)
-            OR (sender_id::text = $2 AND receiver_id::text = $1)`,
+        `DELETE FROM public.friend_requests WHERE (sender_id::text = $1 AND receiver_id::text = $2) OR (sender_id::text = $2 AND receiver_id::text = $1)`,
         [myId, targetId]
       );
     } catch (_) {}
@@ -866,21 +805,7 @@ async function syncUserAndProfileRecord(baseRec, plainPassword) {
   let savedUserRow = null;
   try {
     const uRes = await pool.query(
-      `INSERT INTO public.users
-         (id, username, email, password_hash, avatar_url, banner_url, role, likes_count, nickname, public_id, cards)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
-       ON CONFLICT (id) DO UPDATE SET
-         username = EXCLUDED.username,
-         email = COALESCE(NULLIF(EXCLUDED.email, ''), public.users.email),
-         password_hash = COALESCE(NULLIF(EXCLUDED.password_hash, ''), public.users.password_hash),
-         avatar_url = EXCLUDED.avatar_url,
-         banner_url = EXCLUDED.banner_url,
-         role = COALESCE(NULLIF(EXCLUDED.role, ''), public.users.role),
-         likes_count = EXCLUDED.likes_count,
-         nickname = EXCLUDED.nickname,
-         public_id = COALESCE(NULLIF(EXCLUDED.public_id, ''), public.users.public_id),
-         cards = EXCLUDED.cards
-       RETURNING *`,
+      `INSERT INTO public.users (id, username, email, password_hash, avatar_url, banner_url, role, likes_count, nickname, public_id, cards) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb) ON CONFLICT (id) DO UPDATE SET username = EXCLUDED.username, email = COALESCE(NULLIF(EXCLUDED.email, ''), public.users.email), password_hash = COALESCE(NULLIF(EXCLUDED.password_hash, ''), public.users.password_hash), avatar_url = EXCLUDED.avatar_url, banner_url = EXCLUDED.banner_url, role = COALESCE(NULLIF(EXCLUDED.role, ''), public.users.role), likes_count = EXCLUDED.likes_count, nickname = EXCLUDED.nickname, public_id = COALESCE(NULLIF(EXCLUDED.public_id, ''), public.users.public_id), cards = EXCLUDED.cards RETURNING *`,
       [uid, username, cleanEmail, passwordHash, avatarUrl, bannerUrl, role, likesCount, cleanNick, publicId, JSON.stringify(cardsArr)]
     );
     savedUserRow = uRes.rows[0] || null;
@@ -891,21 +816,7 @@ async function syncUserAndProfileRecord(baseRec, plainPassword) {
   let savedProfileRow = null;
   try {
     const pRes = await pool.query(
-      `INSERT INTO public.profiles
-         (id, nickname, email, avatar_url, banner_url, bio, favorite_titles, equipped_avatar_frame, avatar_frame_shape, cards, showcase)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb)
-       ON CONFLICT (id) DO UPDATE SET
-         nickname = EXCLUDED.nickname,
-         email = COALESCE(NULLIF(EXCLUDED.email, ''), public.profiles.email),
-         avatar_url = EXCLUDED.avatar_url,
-         banner_url = EXCLUDED.banner_url,
-         bio = EXCLUDED.bio,
-         favorite_titles = EXCLUDED.favorite_titles,
-         equipped_avatar_frame = EXCLUDED.equipped_avatar_frame,
-         avatar_frame_shape = EXCLUDED.avatar_frame_shape,
-         cards = EXCLUDED.cards,
-         showcase = EXCLUDED.showcase
-       RETURNING *`,
+      `INSERT INTO public.profiles (id, nickname, email, avatar_url, banner_url, bio, favorite_titles, equipped_avatar_frame, avatar_frame_shape, cards, showcase) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb) ON CONFLICT (id) DO UPDATE SET nickname = EXCLUDED.nickname, email = COALESCE(NULLIF(EXCLUDED.email, ''), public.profiles.email), avatar_url = EXCLUDED.avatar_url, banner_url = EXCLUDED.banner_url, bio = EXCLUDED.bio, favorite_titles = EXCLUDED.favorite_titles, equipped_avatar_frame = EXCLUDED.equipped_avatar_frame, avatar_frame_shape = EXCLUDED.avatar_frame_shape, cards = EXCLUDED.cards, showcase = EXCLUDED.showcase RETURNING *`,
       [uid, cleanNick, cleanEmail || null, avatarUrl, bannerUrl, bio, favoriteTitles, equippedFrame, avatarShape, JSON.stringify(cardsArr), JSON.stringify(showcaseArr)]
     );
     savedProfileRow = pRes.rows[0] || null;
@@ -1191,10 +1102,7 @@ app.post('/api/profile/:targetId/like', async (req, res) => {
     const targetId = String(req.params.targetId || '').trim();
     if (!targetId) return res.status(400).json({ error: 'Missing targetId' });
     const upd = await pool.query(
-      `UPDATE public.users
-       SET likes_count = COALESCE(likes_count, 0) + 1
-       WHERE id::text = $1
-       RETURNING likes_count`,
+      `UPDATE public.users SET likes_count = COALESCE(likes_count, 0) + 1 WHERE id::text = $1 RETURNING likes_count`,
       [targetId]
     );
     return res.json({ success: true, likesCount: upd.rows[0] ? Number(upd.rows[0].likes_count || 0) : 1 });
@@ -1208,11 +1116,7 @@ app.post('/api/profile/:targetId/like', async (req, res) => {
 app.get('/api/shop/banner', async (_req, res) => {
   try {
     const { rows } = await pool.query(
-      `SELECT id, media_type, media_url, link_url, is_active, updated_at
-       FROM shop_banners
-       WHERE is_active = true
-       ORDER BY id DESC
-       LIMIT 1`
+      `SELECT id, media_type, media_url, link_url, is_active, updated_at FROM shop_banners WHERE is_active = true ORDER BY id DESC LIMIT 1`
     );
     res.json(rows[0] || null);
   } catch (err) {
@@ -1230,11 +1134,7 @@ app.put(
       const linkUrl = String(req.body?.linkUrl ?? '').trim();
 
       const currentRes = await pool.query(
-        `SELECT id, media_type, media_url
-         FROM shop_banners
-         WHERE is_active = true
-         ORDER BY id DESC
-         LIMIT 1`
+        `SELECT id, media_type, media_url FROM shop_banners WHERE is_active = true ORDER BY id DESC LIMIT 1`
       );
       const current = currentRes.rows[0];
 
@@ -1262,18 +1162,13 @@ app.put(
       let saved;
       if (current) {
         const upd = await pool.query(
-          `UPDATE shop_banners
-           SET media_type = $1, media_url = $2, link_url = $3, updated_at = NOW()
-           WHERE id = $4
-           RETURNING id, media_type, media_url, link_url, is_active, updated_at`,
+          `UPDATE shop_banners SET media_type = $1, media_url = $2, link_url = $3, updated_at = NOW() WHERE id = $4 RETURNING id, media_type, media_url, link_url, is_active, updated_at`,
           [mediaType, mediaUrl, linkUrl, current.id]
         );
         saved = upd.rows[0];
       } else {
         const ins = await pool.query(
-          `INSERT INTO shop_banners (media_type, media_url, link_url, is_active)
-           VALUES ($1, $2, $3, true)
-           RETURNING id, media_type, media_url, link_url, is_active, updated_at`,
+          `INSERT INTO shop_banners (media_type, media_url, link_url, is_active) VALUES ($1, $2, $3, true) RETURNING id, media_type, media_url, link_url, is_active, updated_at`,
           [mediaType, mediaUrl, linkUrl]
         );
         saved = ins.rows[0];
@@ -1324,19 +1219,13 @@ app.post('/api/admin/shop-banner', async (req, res) => {
 
     try {
       await pool.query(
-        `INSERT INTO public.shop_banner (id, url, mime_type, updated_at)
-         VALUES ('active', $1, $2, NOW())
-         ON CONFLICT (id)
-         DO UPDATE SET url = EXCLUDED.url, mime_type = EXCLUDED.mime_type, updated_at = NOW()`,
+        `INSERT INTO public.shop_banner (id, url, mime_type, updated_at) VALUES ('active', $1, $2, NOW()) ON CONFLICT (id) DO UPDATE SET url = EXCLUDED.url, mime_type = EXCLUDED.mime_type, updated_at = NOW()`,
         [fileData, mimeType]
       );
     } catch (_) {}
 
     await pool.query(
-      `INSERT INTO public.settings (key, url, type, updated_at)
-       VALUES ('shop_banner', $1, $2, NOW())
-       ON CONFLICT (key)
-       DO UPDATE SET url = EXCLUDED.url, type = EXCLUDED.type, updated_at = NOW()`,
+      `INSERT INTO public.settings (key, url, type, updated_at) VALUES ('shop_banner', $1, $2, NOW()) ON CONFLICT (key) DO UPDATE SET url = EXCLUDED.url, type = EXCLUDED.type, updated_at = NOW()`,
       [fileData, mimeType]
     );
 
@@ -1397,20 +1286,7 @@ async function sendResetCodeViaBrevo(toEmail, code) {
       to: [{ email: toEmail }],
       subject: 'Код подтверждения сброса пароля — Mcity',
       textContent: `Ваш код подтверждения для смены пароля на Mcity: ${code}\n\nКод действителен 15 минут. Если вы не запрашивали сброс пароля, просто проигнорируйте это письмо.`,
-      htmlContent: `
-        <div style="font-family: Inter, Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 16px;">
-          <h2 style="margin: 0 0 12px; color: #ef4444; font-size: 20px;">Mcity — Сброс пароля</h2>
-          <p style="margin: 0 0 16px; color: #cbd5e1; font-size: 14px; line-height: 1.5;">
-            Вы запросили восстановление пароля. Введите этот 6-значный код подтверждения в окне на сайте:
-          </p>
-          <div style="font-size: 28px; font-weight: 800; letter-spacing: 6px; text-align: center; padding: 14px; margin: 16px 0; background: #1e293b; border: 1px solid #334155; border-radius: 12px; color: #fbbf24;">
-            ${code}
-          </div>
-          <p style="margin: 0; color: #94a3b8; font-size: 12px; line-height: 1.5;">
-            Код действует <strong>15 минут</strong>. Если это были не вы — просто проигнорируйте письмо.
-          </p>
-        </div>
-      `,
+      htmlContent: ` <div style="font-family: Inter, Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; background: #0f172a; color: #f8fafc; border-radius: 16px;"> <h2 style="margin: 0 0 12px; color: #ef4444; font-size: 20px;">Mcity — Сброс пароля</h2> <p style="margin: 0 0 16px; color: #cbd5e1; font-size: 14px; line-height: 1.5;"> Вы запросили восстановление пароля. Введите этот 6-значный код подтверждения в окне на сайте: </p> <div style="font-size: 28px; font-weight: 800; letter-spacing: 6px; text-align: center; padding: 14px; margin: 16px 0; background: #1e293b; border: 1px solid #334155; border-radius: 12px; color: #fbbf24;"> ${code} </div> <p style="margin: 0; color: #94a3b8; font-size: 12px; line-height: 1.5;"> Код действует <strong>15 минут</strong>. Если это были не вы — просто проигнорируйте письмо. </p> </div> `,
     }),
   });
 
@@ -1421,18 +1297,7 @@ async function sendResetCodeViaBrevo(toEmail, code) {
 }
 
 async function ensurePasswordResetTable() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS public.password_reset_tokens (
-      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-      email text NOT NULL,
-      user_id text,
-      code_hash text NOT NULL,
-      expires_at timestamptz NOT NULL,
-      attempts integer NOT NULL DEFAULT 0,
-      used boolean NOT NULL DEFAULT false,
-      created_at timestamptz NOT NULL DEFAULT now()
-    )
-  `);
+  await pool.query(` CREATE TABLE IF NOT EXISTS public.password_reset_tokens ( id uuid PRIMARY KEY DEFAULT gen_random_uuid(), email text NOT NULL, user_id text, code_hash text NOT NULL, expires_at timestamptz NOT NULL, attempts integer NOT NULL DEFAULT 0, used boolean NOT NULL DEFAULT false, created_at timestamptz NOT NULL DEFAULT now() ) `);
 }
 
 async function dispatchResetCodeToTelegramIfEnabled(email, code) {
@@ -1476,15 +1341,12 @@ app.post('/api/auth/forgot-password', async (req, res) => {
     await sendResetCodeViaBrevo(email, code);
 
     await pool.query(
-      `UPDATE public.password_reset_tokens
-       SET used = true
-       WHERE lower(email) = $1 AND used = false`,
+      `UPDATE public.password_reset_tokens SET used = true WHERE lower(email) = $1 AND used = false`,
       [email]
     );
 
     await pool.query(
-      `INSERT INTO public.password_reset_tokens (email, user_id, code_hash, expires_at, attempts, used)
-       VALUES ($1, $2, $3, $4, 0, false)`,
+      `INSERT INTO public.password_reset_tokens (email, user_id, code_hash, expires_at, attempts, used) VALUES ($1, $2, $3, $4, 0, false)`,
       [email, String(found.id || found.userId || ''), codeHash, expiresAt]
     );
 
@@ -1525,10 +1387,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
     }
 
     const tokenRes = await pool.query(
-      `SELECT * FROM public.password_reset_tokens
-       WHERE lower(email) = $1 AND used = false
-       ORDER BY created_at DESC
-       LIMIT 1`,
+      `SELECT * FROM public.password_reset_tokens WHERE lower(email) = $1 AND used = false ORDER BY created_at DESC LIMIT 1`,
       [email]
     );
 
@@ -1573,11 +1432,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
 
     try {
       await pool.query(
-        `INSERT INTO public.profiles (id, nickname, email, avatar_url, banner_url, cards, showcase)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)
-         ON CONFLICT (id) DO UPDATE SET
-           nickname = COALESCE(NULLIF(EXCLUDED.nickname, ''), public.profiles.nickname),
-           email = COALESCE(NULLIF(EXCLUDED.email, ''), public.profiles.email)`,
+        `INSERT INTO public.profiles (id, nickname, email, avatar_url, banner_url, cards, showcase) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb) ON CONFLICT (id) DO UPDATE SET nickname = COALESCE(NULLIF(EXCLUDED.nickname, ''), public.profiles.nickname), email = COALESCE(NULLIF(EXCLUDED.email, ''), public.profiles.email)`,
         [
           String(found.id),
           found.nickname || found.username || email.split('@')[0],
@@ -1604,21 +1459,8 @@ app.post('/api/auth/reset-password', async (req, res) => {
 let userGiftsTableReady = false;
 async function ensureUserGiftsTable() {
   if (userGiftsTableReady) return;
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS public.user_gifts (
-      id TEXT PRIMARY KEY,
-      target_user_id TEXT NOT NULL,
-      from_user_id TEXT DEFAULT '',
-      from_nickname TEXT DEFAULT 'Читатель',
-      item JSONB NOT NULL DEFAULT '{}'::jsonb,
-      note TEXT DEFAULT '',
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `);
-  await pool.query(`
-    CREATE INDEX IF NOT EXISTS idx_user_gifts_target_created
-    ON public.user_gifts (target_user_id, created_at DESC)
-  `);
+  await pool.query(` CREATE TABLE IF NOT EXISTS public.user_gifts ( id TEXT PRIMARY KEY, target_user_id TEXT NOT NULL, from_user_id TEXT DEFAULT '', from_nickname TEXT DEFAULT 'Читатель', item JSONB NOT NULL DEFAULT '{}'::jsonb, note TEXT DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW() ) `);
+  await pool.query(` CREATE INDEX IF NOT EXISTS idx_user_gifts_target_created ON public.user_gifts (target_user_id, created_at DESC) `);
   userGiftsTableReady = true;
 }
 
@@ -1647,11 +1489,7 @@ app.get('/api/gifts/:userId', async (req, res) => {
       return res.json({ success: true, gifts: [] });
     }
     const { rows } = await pool.query(
-      `SELECT id, target_user_id, from_user_id, from_nickname, item, note, created_at
-       FROM public.user_gifts
-       WHERE target_user_id = $1
-       ORDER BY created_at DESC
-       LIMIT 200`,
+      `SELECT id, target_user_id, from_user_id, from_nickname, item, note, created_at FROM public.user_gifts WHERE target_user_id = $1 ORDER BY created_at DESC LIMIT 200`,
       [userId]
     );
     return res.json({
@@ -1681,12 +1519,7 @@ app.post('/api/gifts', async (req, res) => {
     }
 
     const { rows } = await pool.query(
-      `INSERT INTO public.user_gifts (id, target_user_id, from_user_id, from_nickname, item, note, created_at)
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)
-       ON CONFLICT (id) DO UPDATE SET
-         item = EXCLUDED.item,
-         note = EXCLUDED.note
-       RETURNING id, target_user_id, from_user_id, from_nickname, item, note, created_at`,
+      `INSERT INTO public.user_gifts (id, target_user_id, from_user_id, from_nickname, item, note, created_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7) ON CONFLICT (id) DO UPDATE SET item = EXCLUDED.item, note = EXCLUDED.note RETURNING id, target_user_id, from_user_id, from_nickname, item, note, created_at`,
       [id, targetUserId, fromUserId, fromNickname, JSON.stringify(item), note, createdAt]
     );
 
@@ -1717,23 +1550,7 @@ app.delete('/api/gifts/:giftId', async (req, res) => {
 let avatarFramesTableReady = false;
 async function ensureAvatarFramesTable() {
   if (avatarFramesTableReady) return;
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS public.avatar_frames (
-      id TEXT PRIMARY KEY,
-      title TEXT NOT NULL DEFAULT 'Рамка',
-      category TEXT NOT NULL DEFAULT 'levels',
-      min_level INTEGER NOT NULL DEFAULT 1,
-      rule TEXT DEFAULT '',
-      badge TEXT DEFAULT '',
-      image_url TEXT DEFAULT '',
-      frame_class TEXT DEFAULT '',
-      vfx_html TEXT DEFAULT '',
-      avatar_shape TEXT DEFAULT '',
-      price INTEGER NOT NULL DEFAULT 0,
-      flag TEXT DEFAULT '',
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `);
+  await pool.query(` CREATE TABLE IF NOT EXISTS public.avatar_frames ( id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT 'Рамка', category TEXT NOT NULL DEFAULT 'levels', min_level INTEGER NOT NULL DEFAULT 1, rule TEXT DEFAULT '', badge TEXT DEFAULT '', image_url TEXT DEFAULT '', frame_class TEXT DEFAULT '', vfx_html TEXT DEFAULT '', avatar_shape TEXT DEFAULT '', price INTEGER NOT NULL DEFAULT 0, flag TEXT DEFAULT '', updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW() ) `);
   try { await pool.query(`ALTER TABLE public.avatar_frames ADD COLUMN IF NOT EXISTS avatar_shape TEXT DEFAULT ''`); } catch (_) {}
   try { await pool.query(`ALTER TABLE public.avatar_frames ADD COLUMN IF NOT EXISTS price INTEGER NOT NULL DEFAULT 0`); } catch (_) {}
   try { await pool.query(`ALTER TABLE public.avatar_frames ADD COLUMN IF NOT EXISTS flag TEXT DEFAULT ''`); } catch (_) {}
@@ -1744,9 +1561,7 @@ app.get('/api/avatar-frames', async (_req, res) => {
   try {
     await ensureAvatarFramesTable();
     const { rows } = await pool.query(
-      `SELECT id, title, category, min_level, rule, badge, image_url, frame_class, vfx_html, avatar_shape, price, flag, updated_at
-       FROM public.avatar_frames
-       ORDER BY min_level ASC, id ASC`
+      `SELECT id, title, category, min_level, rule, badge, image_url, frame_class, vfx_html, avatar_shape, price, flag, updated_at FROM public.avatar_frames ORDER BY min_level ASC, id ASC`
     );
     let initialized = false;
     try {
@@ -1813,31 +1628,14 @@ app.put('/api/admin/avatar-frames', async (req, res) => {
 
     for (const r of cleanRows) {
       await pool.query(
-        `INSERT INTO public.avatar_frames
-           (id, title, category, min_level, rule, badge, image_url, frame_class, vfx_html, avatar_shape, price, flag, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
-         ON CONFLICT (id) DO UPDATE SET
-           title = EXCLUDED.title,
-           category = EXCLUDED.category,
-           min_level = EXCLUDED.min_level,
-           rule = EXCLUDED.rule,
-           badge = EXCLUDED.badge,
-           image_url = EXCLUDED.image_url,
-           frame_class = EXCLUDED.frame_class,
-           vfx_html = EXCLUDED.vfx_html,
-           avatar_shape = EXCLUDED.avatar_shape,
-           price = EXCLUDED.price,
-           flag = EXCLUDED.flag,
-           updated_at = NOW()`,
+        `INSERT INTO public.avatar_frames (id, title, category, min_level, rule, badge, image_url, frame_class, vfx_html, avatar_shape, price, flag, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW()) ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, category = EXCLUDED.category, min_level = EXCLUDED.min_level, rule = EXCLUDED.rule, badge = EXCLUDED.badge, image_url = EXCLUDED.image_url, frame_class = EXCLUDED.frame_class, vfx_html = EXCLUDED.vfx_html, avatar_shape = EXCLUDED.avatar_shape, price = EXCLUDED.price, flag = EXCLUDED.flag, updated_at = NOW()`,
         [r.id, r.title, r.category, r.min_level, r.rule, r.badge, r.image_url, r.frame_class, r.vfx_html, r.avatar_shape, r.price, r.flag]
       );
     }
 
     try {
       await pool.query(
-        `INSERT INTO public.settings (key, url, type, updated_at)
-         VALUES ('avatar_frames_initialized', 'true', 'flag', NOW())
-         ON CONFLICT (key) DO UPDATE SET url = 'true', updated_at = NOW()`
+        `INSERT INTO public.settings (key, url, type, updated_at) VALUES ('avatar_frames_initialized', 'true', 'flag', NOW()) ON CONFLICT (key) DO UPDATE SET url = 'true', updated_at = NOW()`
       );
     } catch (_) {}
 
@@ -1852,18 +1650,7 @@ app.put('/api/admin/avatar-frames', async (req, res) => {
 let userInventoryTableReady = false;
 async function ensureUserInventoryTable() {
   if (userInventoryTableReady) return;
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS public.user_inventory (
-      user_id TEXT PRIMARY KEY,
-      jester_coins INTEGER NOT NULL DEFAULT 0,
-      bonus_level INTEGER NOT NULL DEFAULT 0,
-      purchased_frames JSONB NOT NULL DEFAULT '[]'::jsonb,
-      purchased_shapes JSONB NOT NULL DEFAULT '[]'::jsonb,
-      purchased_bgs JSONB NOT NULL DEFAULT '[]'::jsonb,
-      equipped_profile_bg TEXT NOT NULL DEFAULT 'none',
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `);
+  await pool.query(` CREATE TABLE IF NOT EXISTS public.user_inventory ( user_id TEXT PRIMARY KEY, jester_coins INTEGER NOT NULL DEFAULT 0, bonus_level INTEGER NOT NULL DEFAULT 0, purchased_frames JSONB NOT NULL DEFAULT '[]'::jsonb, purchased_shapes JSONB NOT NULL DEFAULT '[]'::jsonb, purchased_bgs JSONB NOT NULL DEFAULT '[]'::jsonb, equipped_profile_bg TEXT NOT NULL DEFAULT 'none', updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW() ) `);
   userInventoryTableReady = true;
 }
 
@@ -1904,13 +1691,7 @@ function normalizeInventoryRow(row, fallbackUserId = '') {
 let userCoinsTableReady = false;
 async function ensureUserCoinsTable() {
   if (userCoinsTableReady) return;
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS public.user_coins (
-      user_id TEXT PRIMARY KEY,
-      coins INTEGER NOT NULL DEFAULT 0 CHECK (coins >= 0),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `);
+  await pool.query(` CREATE TABLE IF NOT EXISTS public.user_coins ( user_id TEXT PRIMARY KEY, coins INTEGER NOT NULL DEFAULT 0 CHECK (coins >= 0), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW() ) `);
   try {
     await pool.query('ALTER PUBLICATION supabase_realtime ADD TABLE public.user_coins');
   } catch (_) {}
@@ -1941,10 +1722,7 @@ async function getUserCoinsRecord(userId) {
     }
   } catch (_) {}
   const ins = await pool.query(
-    `INSERT INTO public.user_coins (user_id, coins, updated_at)
-     VALUES ($1, $2, NOW())
-     ON CONFLICT (user_id) DO UPDATE SET coins = public.user_coins.coins
-     RETURNING user_id, coins, updated_at`,
+    `INSERT INTO public.user_coins (user_id, coins, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (user_id) DO UPDATE SET coins = public.user_coins.coins RETURNING user_id, coins, updated_at`,
     [uid, initialCoins]
   );
   return {
@@ -1960,22 +1738,13 @@ async function setUserCoinsRecord(userId, exactCoins) {
   await ensureUserCoinsTable();
   const safeCoins = Math.max(0, Math.floor(Number(exactCoins) || 0));
   const { rows } = await pool.query(
-    `INSERT INTO public.user_coins (user_id, coins, updated_at)
-     VALUES ($1, $2, NOW())
-     ON CONFLICT (user_id) DO UPDATE SET
-       coins = EXCLUDED.coins,
-       updated_at = NOW()
-     RETURNING user_id, coins, updated_at`,
+    `INSERT INTO public.user_coins (user_id, coins, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (user_id) DO UPDATE SET coins = EXCLUDED.coins, updated_at = NOW() RETURNING user_id, coins, updated_at`,
     [uid, safeCoins]
   );
   try {
     await ensureUserInventoryTable();
     await pool.query(
-      `INSERT INTO public.user_inventory (user_id, jester_coins, updated_at)
-       VALUES ($1, $2, NOW())
-       ON CONFLICT (user_id) DO UPDATE SET
-         jester_coins = EXCLUDED.jester_coins,
-         updated_at = NOW()`,
+      `INSERT INTO public.user_inventory (user_id, jester_coins, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (user_id) DO UPDATE SET jester_coins = EXCLUDED.jester_coins, updated_at = NOW()`,
       [uid, safeCoins]
     );
   } catch (_) {}
@@ -1996,23 +1765,14 @@ async function adjustUserCoinsRecord(userId, delta, requireSufficient = false) {
     return { ...current, insufficient: true };
   }
   const { rows } = await pool.query(
-    `INSERT INTO public.user_coins (user_id, coins, updated_at)
-     VALUES ($1, GREATEST(0, $2::integer), NOW())
-     ON CONFLICT (user_id) DO UPDATE SET
-       coins = GREATEST(0, public.user_coins.coins + $2::integer),
-       updated_at = NOW()
-     RETURNING user_id, coins, updated_at`,
+    `INSERT INTO public.user_coins (user_id, coins, updated_at) VALUES ($1, GREATEST(0, $2::integer), NOW()) ON CONFLICT (user_id) DO UPDATE SET coins = GREATEST(0, public.user_coins.coins + $2::integer), updated_at = NOW() RETURNING user_id, coins, updated_at`,
     [uid, d]
   );
   const finalCoins = Math.max(0, Math.floor(Number(rows[0]?.coins ?? 0)));
   try {
     await ensureUserInventoryTable();
     await pool.query(
-      `INSERT INTO public.user_inventory (user_id, jester_coins, updated_at)
-       VALUES ($1, $2, NOW())
-       ON CONFLICT (user_id) DO UPDATE SET
-         jester_coins = EXCLUDED.jester_coins,
-         updated_at = NOW()`,
+      `INSERT INTO public.user_inventory (user_id, jester_coins, updated_at) VALUES ($1, $2, NOW()) ON CONFLICT (user_id) DO UPDATE SET jester_coins = EXCLUDED.jester_coins, updated_at = NOW()`,
       [uid, finalCoins]
     );
   } catch (_) {}
@@ -2114,18 +1874,7 @@ async function upsertUserInventoryRecord(userId, patch = {}) {
     : prev.equippedProfileBgId;
 
   const { rows } = await pool.query(
-    `INSERT INTO public.user_inventory
-       (user_id, jester_coins, bonus_level, purchased_frames, purchased_shapes, purchased_bgs, equipped_profile_bg, updated_at)
-     VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7, NOW())
-     ON CONFLICT (user_id) DO UPDATE SET
-       jester_coins = EXCLUDED.jester_coins,
-       bonus_level = EXCLUDED.bonus_level,
-       purchased_frames = EXCLUDED.purchased_frames,
-       purchased_shapes = EXCLUDED.purchased_shapes,
-       purchased_bgs = EXCLUDED.purchased_bgs,
-       equipped_profile_bg = EXCLUDED.equipped_profile_bg,
-       updated_at = NOW()
-     RETURNING *`,
+    `INSERT INTO public.user_inventory (user_id, jester_coins, bonus_level, purchased_frames, purchased_shapes, purchased_bgs, equipped_profile_bg, updated_at) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7, NOW()) ON CONFLICT (user_id) DO UPDATE SET jester_coins = EXCLUDED.jester_coins, bonus_level = EXCLUDED.bonus_level, purchased_frames = EXCLUDED.purchased_frames, purchased_shapes = EXCLUDED.purchased_shapes, purchased_bgs = EXCLUDED.purchased_bgs, equipped_profile_bg = EXCLUDED.equipped_profile_bg, updated_at = NOW() RETURNING *`,
     [uid, nextCoins, nextBonusLevel, JSON.stringify(nextFrames), JSON.stringify(nextShapes), JSON.stringify(nextBgs), nextBgId]
   );
 
@@ -2248,13 +1997,7 @@ app.post('/api/admin/user-grant', async (req, res) => {
 let shopConfigTableReady = false;
 async function ensureShopConfigTable() {
   if (shopConfigTableReady) return;
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS public.shop_config (
-      key TEXT PRIMARY KEY,
-      data JSONB NOT NULL DEFAULT '{}'::jsonb,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    )
-  `);
+  await pool.query(` CREATE TABLE IF NOT EXISTS public.shop_config ( key TEXT PRIMARY KEY, data JSONB NOT NULL DEFAULT '{}'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW() ) `);
   try {
     await pool.query(`ALTER TABLE public.shop_config ADD COLUMN IF NOT EXISTS key TEXT`);
     await pool.query(`ALTER TABLE public.shop_config ADD COLUMN IF NOT EXISTS data JSONB NOT NULL DEFAULT '{}'::jsonb`);
@@ -2297,9 +2040,7 @@ async function upsertShopConfigEntry(keyName, valueObj) {
   const payload = JSON.stringify(valueObj);
   try {
     await pool.query(
-      `INSERT INTO public.shop_config (key, data, updated_at)
-       VALUES ($1, $2::jsonb, NOW())
-       ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+      `INSERT INTO public.shop_config (key, data, updated_at) VALUES ($1, $2::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
       [keyName, payload]
     );
   } catch (err) {
@@ -2447,9 +2188,7 @@ async function saveAdminUsersConfig(cfg) {
     Array.isArray(cfg.userIds) ? cfg.userIds.map((id) => String(id || '').trim()).filter(Boolean) : []
   ));
   await pool.query(
-    `INSERT INTO public.shop_config (key, data, updated_at)
-     VALUES ('admin_users', $1::jsonb, NOW())
-     ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+    `INSERT INTO public.shop_config (key, data, updated_at) VALUES ('admin_users', $1::jsonb, NOW()) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
     [JSON.stringify({ emails, userIds })]
   );
   return { emails, userIds };
@@ -2715,31 +2454,8 @@ app.post('/api/db/query', async (req, res) => {
 
 async function ensureVkMangaAndChaptersSchema() {
   try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS public.mangas (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        author TEXT DEFAULT '',
-        cover TEXT DEFAULT '',
-        description TEXT DEFAULT '',
-        is_hidden BOOLEAN DEFAULT FALSE,
-        tags JSONB DEFAULT '[]'::jsonb,
-        chapters_count INTEGER DEFAULT 0,
-        created_at TIMESTAMPTZ DEFAULT NOW()
-      )
-    `);
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS public.chapters (
-        id BIGSERIAL PRIMARY KEY,
-        manga_id TEXT NOT NULL,
-        chapter_number INTEGER NOT NULL,
-        title TEXT NOT NULL,
-        pages JSONB DEFAULT '[]'::jsonb,
-        source_library TEXT DEFAULT 'VK Article',
-        created_at TIMESTAMPTZ DEFAULT NOW(),
-        UNIQUE (manga_id, chapter_number)
-      )
-    `);
+    await pool.query(` CREATE TABLE IF NOT EXISTS public.mangas ( id TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT DEFAULT '', cover TEXT DEFAULT '', description TEXT DEFAULT '', is_hidden BOOLEAN DEFAULT FALSE, tags JSONB DEFAULT '[]'::jsonb, chapters_count INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT NOW() ) `);
+    await pool.query(` CREATE TABLE IF NOT EXISTS public.chapters ( id BIGSERIAL PRIMARY KEY, manga_id TEXT NOT NULL, chapter_number INTEGER NOT NULL, title TEXT NOT NULL, pages JSONB DEFAULT '[]'::jsonb, source_library TEXT DEFAULT 'VK Article', created_at TIMESTAMPTZ DEFAULT NOW(), UNIQUE (manga_id, chapter_number) ) `);
     await pool.query(`ALTER TABLE public.chapters ADD COLUMN IF NOT EXISTS source_library TEXT DEFAULT 'VK Article'`).catch(() => {});
   } catch (err) {
     console.warn('[VK Import] Проверка схемы mangas/chapters:', err.message || err);
@@ -2954,14 +2670,7 @@ async function syncMangaAndChapterToSupabaseGateway(mangaRecord, chapterRecord) 
   }
 }
 
-async function runVkArticlesImport({
-  ownerId = '',
-  domain = '',
-  serviceToken = '',
-  count = 30,
-  maxChapters = 10,
-  communityName = '',
-} = {}) {
+async function runVkArticlesImport({ ownerId = '', domain = '', serviceToken = '', count = 30, maxChapters = 10, communityName = '', } = {}) {
   if (isVkImportRunning) {
     return { skipped: true, reason: 'already_running' };
   }
@@ -3078,19 +2787,13 @@ async function runVkArticlesImport({
 
           try {
             const insM = await pool.query(
-              `INSERT INTO public.mangas (id, title, author, cover, description, is_hidden, tags)
-               VALUES ($1, $2, $3, $4, $5, FALSE, $6::jsonb)
-               ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title
-               RETURNING id, title, cover, author, description`,
+              `INSERT INTO public.mangas (id, title, author, cover, description, is_hidden, tags) VALUES ($1, $2, $3, $4, $5, FALSE, $6::jsonb) ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title RETURNING id, title, cover, author, description`,
               [newMangaId, entry.mangaTitle, authorLabel, tgCoverUrl, descText, JSON.stringify(['Манхва'])]
             );
             dbManga = insM.rows[0] || { id: newMangaId, title: entry.mangaTitle, cover: tgCoverUrl, author: authorLabel, description: descText };
           } catch (_) {
             const insM = await pool.query(
-              `INSERT INTO public.mangas (id, title, author, cover, description)
-               VALUES ($1, $2, $3, $4, $5)
-               ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title
-               RETURNING id, title, cover, author, description`,
+              `INSERT INTO public.mangas (id, title, author, cover, description) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title RETURNING id, title, cover, author, description`,
               [newMangaId, entry.mangaTitle, authorLabel, tgCoverUrl, descText]
             );
             dbManga = insM.rows[0] || { id: newMangaId, title: entry.mangaTitle, cover: tgCoverUrl, author: authorLabel, description: descText };
@@ -3163,10 +2866,7 @@ async function runVkArticlesImport({
 
         const nextChapterNum = maxSeq + 1;
         await pool.query(
-          `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library)
-           VALUES ($1, $2, $3, $4::jsonb, 'VK Article')
-           ON CONFLICT (manga_id, chapter_number)
-           DO UPDATE SET title = EXCLUDED.title, pages = EXCLUDED.pages, source_library = 'VK Article'`,
+          `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library) VALUES ($1, $2, $3, $4::jsonb, 'VK Article') ON CONFLICT (manga_id, chapter_number) DO UPDATE SET title = EXCLUDED.title, pages = EXCLUDED.pages, source_library = 'VK Article'`,
           [String(dbManga.id), nextChapterNum, entry.chapterTitle, JSON.stringify(tgPages)]
         );
 
@@ -3437,11 +3137,7 @@ async function ymDiscoverMangaUrls(startUrl, maxCatalogPages = 1, maxMangas = 20
   return discovered.slice(0, maxMangas);
 }
 
-/**
- * Зеркалирование изображения:
- * - Страницы глав отправляются в Telegram как файл (sendDocument) для сохранения исходного качества.
- * - Превью/обложка манги зеркалируется отдельно в cover тайтла.
- */
+/** * Зеркалирование изображения: * - Страницы глав отправляются в Telegram как файл (sendDocument) для сохранения исходного качества. * - Превью/обложка манги зеркалируется отдельно в cover тайтла. */
 async function ymMirrorImage(imageUrl, fileTag, referer = 'https://yamiko.me/', options = {}) {
   if (!imageUrl) return '';
   if (imageUrl.startsWith('/api/proxy-image') || imageUrl.startsWith('/uploads/')) {
@@ -3928,14 +3624,7 @@ async function ymResolveCanonicalManga(parsedManga, chaptersCount, summary) {
   }
 
   await pool.query(
-    `INSERT INTO public.mangas (id, title, author, cover, description, is_hidden, tags, chapters_count)
-     VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8)
-     ON CONFLICT (id) DO UPDATE SET
-       title = EXCLUDED.title,
-       author = COALESCE(NULLIF(EXCLUDED.author, ''), public.mangas.author),
-       cover = COALESCE(NULLIF(EXCLUDED.cover, ''), public.mangas.cover),
-       description = COALESCE(NULLIF(EXCLUDED.description, ''), public.mangas.description),
-       is_hidden = FALSE`,
+    `INSERT INTO public.mangas (id, title, author, cover, description, is_hidden, tags, chapters_count) VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8) ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, author = COALESCE(NULLIF(EXCLUDED.author, ''), public.mangas.author), cover = COALESCE(NULLIF(EXCLUDED.cover, ''), public.mangas.cover), description = COALESCE(NULLIF(EXCLUDED.description, ''), public.mangas.description), is_hidden = FALSE`,
     [
       mangaRow.id,
       mangaRow.title,
@@ -4019,15 +3708,12 @@ async function ymSaveAndSyncChapter(mangaId, mangaTitle, chapterSeq, chapterTitl
 
   if (existingByNum.rows.length > 0) {
     await pool.query(
-      `UPDATE public.chapters
-       SET title = $3, pages = $4::jsonb, source_library = 'Yamiko'
-       WHERE manga_id = $1 AND chapter_number = $2`,
+      `UPDATE public.chapters SET title = $3, pages = $4::jsonb, source_library = 'Yamiko' WHERE manga_id = $1 AND chapter_number = $2`,
       [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages]
     );
   } else {
     await pool.query(
-      `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library)
-       VALUES ($1, $2, $3, $4::jsonb, 'Yamiko')`,
+      `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library) VALUES ($1, $2, $3, $4::jsonb, 'Yamiko')`,
       [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages]
     );
   }
@@ -4050,15 +3736,7 @@ async function ymSaveAndSyncChapter(mangaId, mangaTitle, chapterSeq, chapterTitl
   );
 }
 
-async function runYamikoImport({
-  urls = [],
-  maxMangas = 10,
-  maxCatalogPages = 1,
-  maxChapters = 10,
-  mangaDelayMs = 2500,
-  chapterDelayMs = 1800,
-  pageDelayMs = 450,
-} = {}) {
+async function runYamikoImport({ urls = [], maxMangas = 10, maxCatalogPages = 1, maxChapters = 10, mangaDelayMs = 2500, chapterDelayMs = 1800, pageDelayMs = 450, } = {}) {
   if (isYamikoImportRunning) {
     return { skipped: true, reason: 'already_running' };
   }
@@ -4379,6 +4057,272 @@ app.get('/api/admin/yamiko-import/status', (_req, res) => {
     lastSummary: yamikoImportLastSummary,
   });
 });
+
+// ============================================================================
+// MCITY MANGA HUB — обнаружение тайтлов и новых глав (только метаданные/ссылки)
+// Не копирует страницы глав или изображения с внешних сайтов.
+// ============================================================================
+const MANGA_HUB_ALLOWED_HOSTS = new Set(['mangahub.ru', 'www.mangahub.ru', 'yamiko.me', 'www.yamiko.me', 'mangashi.org', 'www.mangashi.org']);
+let mangaHubScanRunning = false;
+let mangaHubLastScanAt = null;
+let mangaHubLastScanSummary = null;
+const mangaHubCache = new Map();
+
+function mangaHubSafeUrl(raw, base) {
+  try {
+    const u = new URL(String(raw || ''), base || undefined);
+    if (!['http:', 'https:'].includes(u.protocol)) return null;
+    if (!MANGA_HUB_ALLOWED_HOSTS.has(u.hostname.toLowerCase())) return null;
+    u.hash = '';
+    return u.toString();
+  } catch (_) { return null; }
+}
+
+function mangaHubNormalizeText(value) {
+  return String(value || '').replace(/\s+/g, ' ').trim();
+}
+
+function mangaHubNormalizeKey(value) {
+  return mangaHubNormalizeText(value).toLocaleLowerCase('ru-RU').replace(/ё/g, 'е').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function mangaHubLooksLikeChapter(label, href) {
+  const s = `${label || ''} ${href || ''}`.toLowerCase();
+  return /(?:глава|том|chapter|chap\.?|ch\.?|episode|эпизод)\s*[-№#:]?\s*\d+(?:[.,]\d+)?/i.test(s) || /\/(?:chapter|chapters|ch|read|reader|episode)[\/_-]/i.test(href || '');
+}
+
+async function mangaHubFetchHtml(rawUrl) {
+  let current = mangaHubSafeUrl(rawUrl);
+  if (!current) throw new Error('Источник не входит в список разрешённых доменов');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    let response = null;
+    for (let redirect = 0; redirect <= 3; redirect++) {
+      response = await fetch(current, {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: {
+          'User-Agent': 'McityMangaHub/1.0 (+https://mcity.example; metadata scanner)',
+          'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+        },
+      });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = response.headers.get('location');
+        const next = mangaHubSafeUrl(location, current);
+        if (!next) throw new Error('Перенаправление на посторонний домен заблокировано');
+        current = next;
+        continue;
+      }
+      break;
+    }
+    if (!response || !response.ok) throw new Error(`Источник ответил HTTP ${response ? response.status : 'ошибка'}`);
+    const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+    if (contentType && !contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
+      throw new Error('Источник не вернул HTML-страницу');
+    }
+    const html = await response.text();
+    if (html.length > 4 * 1024 * 1024) throw new Error('Страница слишком большая для сканирования');
+    return { html, url: current };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
+  const $ = cheerio.load(html);
+  const title = mangaHubNormalizeText($('h1').first().text() || $('meta[property="og:title"]').attr('content') || $('title').first().text());
+  if (!title || title.length < 2) return null;
+  const description = mangaHubNormalizeText($('[class*="description"], [class*="synopsis"], [itemprop="description"]').first().text() || $('meta[property="og:description"]').attr('content') || '');
+  const coverRaw = $('meta[property="og:image"]').attr('content') || $('[class*="cover"] img, [class*="poster"] img').first().attr('data-src') || $('[class*="cover"] img, [class*="poster"] img').first().attr('src') || '';
+  const cover = coverRaw ? mangaHubSafeUrl(coverRaw, pageUrl) : '';
+  const author = mangaHubNormalizeText($('[class*="author"], [itemprop="author"]').first().text()) || '';
+  const tags = [];
+  $('[class*="genre"] a, [class*="tag"] a, a[href*="genre"], a[href*="tag"]').each((_, el) => {
+    const tag = mangaHubNormalizeText($(el).text()).replace(/^#/, '');
+    if (tag && tag.length <= 40 && !tags.includes(tag) && tags.length < 20) tags.push(tag);
+  });
+  const chapterMap = new Map();
+  $('a[href]').each((_, el) => {
+    const label = mangaHubNormalizeText($(el).text());
+    const href = mangaHubSafeUrl($(el).attr('href'), pageUrl);
+    if (!href || !mangaHubLooksLikeChapter(label, href)) return;
+    const numberMatch = `${label} ${href}`.match(/(?:глава|том|chapter|chap\.?|ch\.?|episode|эпизод)[\s_\-/№#:]*(\d+(?:[.,]\d+)?)/i);
+    const chapterNumber = numberMatch ? Number(numberMatch[1].replace(',', '.')) : null;
+    const chapterTitle = label || (chapterNumber !== null ? `Глава ${chapterNumber}` : 'Новая глава');
+    const key = chapterNumber !== null ? `n:${chapterNumber}` : href;
+    if (!chapterMap.has(key)) chapterMap.set(key, { chapter: chapterTitle, chapterNumber, chapterUrl: href });
+  });
+  const chapters = Array.from(chapterMap.values()).slice(0, 150);
+  return {
+    title,
+    author,
+    cover: cover || '',
+    description,
+    tags,
+    source: sourceName,
+    sourceUrl: pageUrl,
+    url: pageUrl,
+    chapters,
+  };
+}
+
+function mangaHubCandidateLinks(html, pageUrl, query = '') {
+  const $ = cheerio.load(html);
+  const queryKey = mangaHubNormalizeKey(query);
+  const found = new Map();
+  $('a[href]').each((_, el) => {
+    const href = mangaHubSafeUrl($(el).attr('href'), pageUrl);
+    const label = mangaHubNormalizeText($(el).text());
+    if (!href || !label || label.length < 2 || label.length > 180) return;
+    if (mangaHubLooksLikeChapter(label, href)) return;
+    if (/^(главная|каталог|жанры|войти|регистрация|читать|далее|назад|поиск|манга|манхва)$/i.test(label)) return;
+    if (queryKey) {
+      const labelKey = mangaHubNormalizeKey(label);
+      if (!labelKey.includes(queryKey) && !queryKey.includes(labelKey)) return;
+    }
+    const path = new URL(href).pathname;
+    if (path === '/' || /\.(?:jpg|jpeg|png|webp|gif|svg|css|js)$/i.test(path)) return;
+    if (!found.has(href)) found.set(href, label);
+  });
+  return Array.from(found, ([url, label]) => ({ url, label })).slice(0, 20);
+}
+
+async function mangaHubGetSourcePages(source) {
+  const root = mangaHubSafeUrl(source.url);
+  if (!root) throw new Error('Некорректный URL источника');
+  const candidates = [root];
+  const host = new URL(root).hostname;
+  if (host.includes('yamiko')) candidates.push(mangaHubSafeUrl('/catalog', root));
+  if (host.includes('mangahub')) candidates.push(mangaHubSafeUrl('/catalog', root));
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+
+async function mangaHubScanSources(sources, options = {}) {
+  if (mangaHubScanRunning) throw new Error('Сканирование уже выполняется');
+  mangaHubScanRunning = true;
+  mangaHubLastScanAt = new Date().toISOString();
+  const results = [];
+  const errors = [];
+  const seenTitles = new Set();
+  const maxDetails = Math.max(1, Math.min(8, Number(options.maxDetails) || 5));
+  try {
+    for (const source of (Array.isArray(sources) ? sources : []).slice(0, 8)) {
+      if (source && source.enabled === false) continue;
+      const sourceUrl = mangaHubSafeUrl(source && source.url);
+      if (!sourceUrl) { errors.push(`${String(source?.name || 'Источник')}: домен не разрешён`); continue; }
+      const sourceName = mangaHubNormalizeText(source.name) || new URL(sourceUrl).hostname;
+      try {
+        let candidates = [];
+        for (const pageUrl of await mangaHubGetSourcePages({ ...source, url: sourceUrl })) {
+          try {
+            const fetched = await mangaHubFetchHtml(pageUrl);
+            candidates.push(...mangaHubCandidateLinks(fetched.html, fetched.url));
+          } catch (e) { errors.push(`${sourceName}: ${e.message || e}`); }
+          await new Promise(resolve => setTimeout(resolve, 900));
+        }
+        const unique = new Map(candidates.map(x => [x.url, x]));
+        let detailsRead = 0;
+        for (const candidate of unique.values()) {
+          if (detailsRead >= maxDetails) break;
+          detailsRead++;
+          try {
+            const fetched = await mangaHubFetchHtml(candidate.url);
+            const item = mangaHubExtractMangaFromPage(fetched.html, fetched.url, sourceName);
+            if (!item) continue;
+            const titleKey = mangaHubNormalizeKey(item.title);
+            if (titleKey && !seenTitles.has(`${sourceName}:${titleKey}`)) {
+              seenTitles.add(`${sourceName}:${titleKey}`);
+              const chapters = item.chapters.length ? item.chapters : [{ chapter: '', chapterNumber: null, chapterUrl: '' }];
+              for (const ch of chapters) {
+                results.push({
+                  title: item.title,
+                  author: item.author,
+                  cover: item.cover,
+                  description: item.description,
+                  tags: item.tags,
+                  source: sourceName,
+                  sourceUrl: item.sourceUrl,
+                  url: item.sourceUrl,
+                  chapter: ch.chapter,
+                  chapterNumber: ch.chapterNumber,
+                  chapterUrl: ch.chapterUrl,
+                  status: ch.chapter ? 'new_chapter' : 'title_found',
+                  fingerprint: `${item.sourceUrl}|${ch.chapterNumber ?? ch.chapter ?? 'title'}`,
+                  detectedAt: new Date().toISOString(),
+                });
+              }
+            }
+          } catch (e) { errors.push(`${sourceName} (${candidate.url}): ${e.message || e}`); }
+          await new Promise(resolve => setTimeout(resolve, 900));
+        }
+      } catch (e) { errors.push(`${sourceName}: ${e.message || e}`); }
+    }
+  } finally {
+    mangaHubLastScanSummary = { scannedAt: mangaHubLastScanAt, count: results.length, errors };
+    mangaHubScanRunning = false;
+  }
+  return { items: results.slice(0, 300), errors, scannedAt: mangaHubLastScanAt };
+}
+
+app.post('/api/manga-hub/scan', async (req, res) => {
+  try {
+    const sources = Array.isArray(req.body?.sources) ? req.body.sources : [];
+    if (!sources.length) return res.status(400).json({ success: false, error: 'Не переданы источники для проверки' });
+    const result = await mangaHubScanSources(sources, { maxDetails: 5 });
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    const status = /уже выполняется/i.test(err.message || '') ? 409 : 500;
+    return res.status(status).json({ success: false, error: err.message || 'Ошибка сканирования Manga Hub' });
+  }
+});
+
+app.post('/api/manga-hub/search', async (req, res) => {
+  try {
+    const query = mangaHubNormalizeText(req.body?.query);
+    if (!query || query.length < 2) return res.status(400).json({ success: false, error: 'Введите название длиной от 2 символов' });
+    const sources = Array.isArray(req.body?.sources) ? req.body.sources : [];
+    if (!sources.length) return res.status(400).json({ success: false, error: 'Не переданы источники для поиска' });
+    if (mangaHubScanRunning) return res.status(409).json({ success: false, error: 'Сканирование уже выполняется' });
+    mangaHubScanRunning = true;
+    const results = [];
+    const errors = [];
+    try {
+      for (const source of sources.slice(0, 8)) {
+        if (source?.enabled === false) continue;
+        const sourceUrl = mangaHubSafeUrl(source?.url);
+        if (!sourceUrl) { errors.push(`${source?.name || 'Источник'}: домен не разрешён`); continue; }
+        for (const pageUrl of await mangaHubGetSourcePages({ ...source, url: sourceUrl })) {
+          try {
+            const fetched = await mangaHubFetchHtml(pageUrl);
+            const candidates = mangaHubCandidateLinks(fetched.html, fetched.url, query);
+            for (const candidate of candidates.slice(0, 6)) {
+              try {
+                const detail = await mangaHubFetchHtml(candidate.url);
+                const item = mangaHubExtractMangaFromPage(detail.html, detail.url, mangaHubNormalizeText(source.name) || new URL(sourceUrl).hostname);
+                if (item && mangaHubNormalizeKey(item.title).includes(mangaHubNormalizeKey(query))) {
+                  results.push({ ...item, sourceUrl: item.sourceUrl, url: item.sourceUrl });
+                }
+              } catch (e) { errors.push(`${source?.name || 'Источник'}: ${e.message || e}`); }
+              await new Promise(resolve => setTimeout(resolve, 900));
+            }
+          } catch (e) { errors.push(`${source?.name || 'Источник'}: ${e.message || e}`); }
+          await new Promise(resolve => setTimeout(resolve, 900));
+        }
+      }
+    } finally { mangaHubScanRunning = false; }
+    return res.json({ success: true, results: results.slice(0, 100), errors });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка поиска Manga Hub' });
+  }
+});
+
+app.get('/api/manga-hub/status', (_req, res) => res.json({
+  success: true,
+  running: mangaHubScanRunning,
+  lastScanAt: mangaHubLastScanAt,
+  lastSummary: mangaHubLastScanSummary,
+}));
 
 // --- JSON 404 для всех неизвестных /api/* маршрутов ---
 app.use('/api', (_req, res) => {
