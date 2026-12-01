@@ -4461,17 +4461,19 @@ app.post('/api/manga-hub/scan-now',async(_req,res)=>{
     const q=await pool.query("SELECT * FROM public.manga_hub_sources WHERE enabled=TRUE ORDER BY priority LIMIT 8");
     if(!q.rows.length)return res.status(400).json({success:false,error:'Нет включённых источников'});
     const result=await mangaHubScanSources(q.rows,{maxDetails:30});
-    let saved=0;
+    let saved=0, inserted=0, refreshed=0;
     for(const x of result.items||[]){
       const fp=String(x.fingerprint||[x.sourceUrl,x.chapterNumber??x.chapter??'title'].join('|'));
+      const exists=await pool.query('SELECT 1 FROM public.manga_hub_queue WHERE fingerprint=$1',[fp]);
       await pool.query(`INSERT INTO public.manga_hub_queue(fingerprint,title,author,cover,description,tags,source_name,source_url,chapter,chapter_number,chapter_url,total_chapters,manga_status)
       VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)
       ON CONFLICT(fingerprint) DO UPDATE SET title=EXCLUDED.title,author=COALESCE(NULLIF(EXCLUDED.author,''),manga_hub_queue.author),cover=COALESCE(NULLIF(EXCLUDED.cover,''),manga_hub_queue.cover),description=COALESCE(NULLIF(EXCLUDED.description,''),manga_hub_queue.description),tags=CASE WHEN jsonb_array_length(EXCLUDED.tags)>0 THEN EXCLUDED.tags ELSE manga_hub_queue.tags END,last_seen_at=NOW(),chapter=EXCLUDED.chapter,chapter_number=EXCLUDED.chapter_number,chapter_url=EXCLUDED.chapter_url,total_chapters=GREATEST(manga_hub_queue.total_chapters,EXCLUDED.total_chapters),manga_status=CASE WHEN EXCLUDED.manga_status<>'unknown' THEN EXCLUDED.manga_status ELSE manga_hub_queue.manga_status END`,
       [fp,x.title||'Без названия',x.author||'',x.cover||'',x.description||'',JSON.stringify(x.tags||[]),x.source||'',x.sourceUrl||'',x.chapter||'',x.chapterNumber??null,x.chapterUrl||'',x.totalChapters||0,x.mangaStatus||'unknown']);
       saved++;
+      if (exists.rowCount) refreshed++; else inserted++;
     }
     await pool.query('UPDATE public.manga_hub_sources SET last_scanned_at=NOW(),last_error=NULL WHERE enabled=TRUE');
-    res.json({success:true,saved,errors:result.errors||[],scannedAt:new Date().toISOString()});
+    res.json({success:true,saved,queue:{inserted,refreshed,total:saved},errors:result.errors||[],scannedAt:new Date().toISOString()});
   }catch(e){console.error('Manga Hub scan:',e);res.status(500).json({success:false,error:e.message||'Ошибка сканирования'});}
 });
 app.patch('/api/manga-hub/queue/priority',async(req,res)=>{
