@@ -4296,6 +4296,8 @@ async function mangaHubScanSources(sources, options = {}) {
                   author: item.author,
                   cover: item.cover,
                   description: item.description,
+                  totalChapters: item.totalChapters || item.chapters.length,
+                  mangaStatus: item.status || 'unknown',
                   tags: item.tags,
                   source: sourceName,
                   sourceUrl: item.sourceUrl,
@@ -4396,10 +4398,13 @@ async function ensureMangaHubTables() {
       tags JSONB NOT NULL DEFAULT '[]'::jsonb, source_name TEXT NOT NULL DEFAULT '',
       source_url TEXT NOT NULL, chapter TEXT NOT NULL DEFAULT '',
       chapter_number NUMERIC, chapter_url TEXT NOT NULL DEFAULT '',
+      total_chapters INTEGER NOT NULL DEFAULT 0, manga_status TEXT NOT NULL DEFAULT 'unknown',
       status TEXT NOT NULL DEFAULT 'waiting', priority INTEGER NOT NULL DEFAULT 0,
       first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       last_error TEXT
     );
+    ALTER TABLE public.manga_hub_queue ADD COLUMN IF NOT EXISTS total_chapters INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE public.manga_hub_queue ADD COLUMN IF NOT EXISTS manga_status TEXT NOT NULL DEFAULT 'unknown';
     CREATE INDEX IF NOT EXISTS manga_hub_queue_status_idx
       ON public.manga_hub_queue(status, priority DESC, last_seen_at DESC);
     CREATE TABLE IF NOT EXISTS public.manga_hub_chapter_links (
@@ -4459,10 +4464,10 @@ app.post('/api/manga-hub/scan-now',async(_req,res)=>{
     let saved=0;
     for(const x of result.items||[]){
       const fp=String(x.fingerprint||[x.sourceUrl,x.chapterNumber??x.chapter??'title'].join('|'));
-      await pool.query(`INSERT INTO public.manga_hub_queue(fingerprint,title,author,cover,description,tags,source_name,source_url,chapter,chapter_number,chapter_url)
-      VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11)
-      ON CONFLICT(fingerprint) DO UPDATE SET title=EXCLUDED.title,author=COALESCE(NULLIF(EXCLUDED.author,''),manga_hub_queue.author),cover=COALESCE(NULLIF(EXCLUDED.cover,''),manga_hub_queue.cover),description=COALESCE(NULLIF(EXCLUDED.description,''),manga_hub_queue.description),tags=CASE WHEN jsonb_array_length(EXCLUDED.tags)>0 THEN EXCLUDED.tags ELSE manga_hub_queue.tags END,last_seen_at=NOW(),chapter=EXCLUDED.chapter,chapter_number=EXCLUDED.chapter_number,chapter_url=EXCLUDED.chapter_url`,
-      [fp,x.title||'Без названия',x.author||'',x.cover||'',x.description||'',JSON.stringify(x.tags||[]),x.source||'',x.sourceUrl||'',x.chapter||'',x.chapterNumber??null,x.chapterUrl||'']);
+      await pool.query(`INSERT INTO public.manga_hub_queue(fingerprint,title,author,cover,description,tags,source_name,source_url,chapter,chapter_number,chapter_url,total_chapters,manga_status)
+      VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)
+      ON CONFLICT(fingerprint) DO UPDATE SET title=EXCLUDED.title,author=COALESCE(NULLIF(EXCLUDED.author,''),manga_hub_queue.author),cover=COALESCE(NULLIF(EXCLUDED.cover,''),manga_hub_queue.cover),description=COALESCE(NULLIF(EXCLUDED.description,''),manga_hub_queue.description),tags=CASE WHEN jsonb_array_length(EXCLUDED.tags)>0 THEN EXCLUDED.tags ELSE manga_hub_queue.tags END,last_seen_at=NOW(),chapter=EXCLUDED.chapter,chapter_number=EXCLUDED.chapter_number,chapter_url=EXCLUDED.chapter_url,total_chapters=GREATEST(manga_hub_queue.total_chapters,EXCLUDED.total_chapters),manga_status=CASE WHEN EXCLUDED.manga_status<>'unknown' THEN EXCLUDED.manga_status ELSE manga_hub_queue.manga_status END`,
+      [fp,x.title||'Без названия',x.author||'',x.cover||'',x.description||'',JSON.stringify(x.tags||[]),x.source||'',x.sourceUrl||'',x.chapter||'',x.chapterNumber??null,x.chapterUrl||'',x.totalChapters||0,x.mangaStatus||'unknown']);
       saved++;
     }
     await pool.query('UPDATE public.manga_hub_sources SET last_scanned_at=NOW(),last_error=NULL WHERE enabled=TRUE');
@@ -4486,9 +4491,9 @@ app.post('/api/manga-hub/import-selected',async(req,res)=>{
         const key=mangaHubNormalizeKey(x.title);
         const existing=await pool.query('SELECT id,title FROM public.mangas WHERE lower(title)=lower($1) LIMIT 1',[x.title]);
         const id=existing.rows[0]?.id||'mh_'+crypto.createHash('sha1').update(key).digest('hex').slice(0,16);
-        await pool.query(`INSERT INTO public.mangas(id,title,author,cover,description,is_hidden,tags,chapters_count) VALUES($1,$2,$3,$4,$5,FALSE,$6::jsonb,0)
-        ON CONFLICT(id) DO UPDATE SET cover=COALESCE(NULLIF(EXCLUDED.cover,''),mangas.cover),author=COALESCE(NULLIF(EXCLUDED.author,''),mangas.author),description=COALESCE(NULLIF(EXCLUDED.description,''),mangas.description),is_hidden=FALSE`,
-        [id,x.title,x.author,x.cover,x.description,JSON.stringify(Array.isArray(x.tags)?x.tags:[])]);
+        await pool.query(`INSERT INTO public.mangas(id,title,author,cover,description,is_hidden,tags,chapters_count) VALUES($1,$2,$3,$4,$5,FALSE,$6::jsonb,$7)
+        ON CONFLICT(id) DO UPDATE SET cover=COALESCE(NULLIF(EXCLUDED.cover,''),mangas.cover),author=COALESCE(NULLIF(EXCLUDED.author,''),mangas.author),description=COALESCE(NULLIF(EXCLUDED.description,''),mangas.description),chapters_count=GREATEST(mangas.chapters_count,EXCLUDED.chapters_count),is_hidden=FALSE`,
+        [id,x.title,x.author,x.cover,x.description,JSON.stringify(Array.isArray(x.tags)?x.tags:[]),Number(x.total_chapters)||0]);
         if (x.chapter_url) {
           const chapterKey = x.chapter_number == null ? (mangaHubNormalizeKey(x.chapter) || x.fingerprint) : String(x.chapter_number);
           await pool.query(
@@ -4531,8 +4536,8 @@ async function mangaHubBackgroundTick() {
       const fp = String(item.fingerprint || `${mangaHubNormalizeKey(item.title)}|${item.chapterNumber ?? 'title'}`);
       await pool.query(
         `INSERT INTO public.manga_hub_queue
-         (fingerprint,title,author,cover,description,tags,source_name,source_url,chapter,chapter_number,chapter_url)
-         VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11)
+         (fingerprint,title,author,cover,description,tags,source_name,source_url,chapter,chapter_number,chapter_url,total_chapters,manga_status)
+         VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)
          ON CONFLICT(fingerprint) DO UPDATE SET
            author=COALESCE(NULLIF(EXCLUDED.author,''),manga_hub_queue.author),
            cover=COALESCE(NULLIF(EXCLUDED.cover,''),manga_hub_queue.cover),
@@ -4543,10 +4548,12 @@ async function mangaHubBackgroundTick() {
            source_url=EXCLUDED.source_url,
            chapter=EXCLUDED.chapter,
            chapter_number=EXCLUDED.chapter_number,
-           chapter_url=EXCLUDED.chapter_url`,
+           chapter_url=EXCLUDED.chapter_url,
+           total_chapters=GREATEST(manga_hub_queue.total_chapters,EXCLUDED.total_chapters),
+           manga_status=CASE WHEN EXCLUDED.manga_status<>'unknown' THEN EXCLUDED.manga_status ELSE manga_hub_queue.manga_status END`,
         [fp,item.title || 'Без названия',item.author || '',item.cover || '',item.description || '',
           JSON.stringify(item.tags || []),item.source || '',item.sourceUrl || '',item.chapter || '',
-          item.chapterNumber ?? null,item.chapterUrl || '']
+          item.chapterNumber ?? null,item.chapterUrl || '',item.totalChapters || 0,item.status || 'unknown']
       );
     }
     for (const source of due.rows) {
