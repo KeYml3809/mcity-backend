@@ -4443,6 +4443,77 @@ app.post('/api/manga-hub/import-selected',async(req,res)=>{
   }catch(e){console.error(e);res.status(500).json({success:false,error:e.message});}
 });
 
+// --- Фоновое сканирование Manga Hub на сервере Render ---
+// Не зависит от открытой вкладки браузера. Интервал и период обхода настраиваются env.
+let mangaHubWorkerRunning = false;
+const MANGA_HUB_WORKER_TICK_MS = Math.max(60_000, Number(process.env.MANGA_HUB_WORKER_TICK_MS) || 15 * 60_000);
+const MANGA_HUB_SOURCE_SCAN_HOURS = Math.max(1, Number(process.env.MANGA_HUB_SOURCE_SCAN_HOURS) || 6);
+
+async function mangaHubBackgroundTick() {
+  if (mangaHubWorkerRunning || mangaHubScanRunning) return;
+  mangaHubWorkerRunning = true;
+  try {
+    await ensureMangaHubTables();
+    const due = await pool.query(
+      `SELECT * FROM public.manga_hub_sources
+       WHERE enabled=TRUE AND (last_scanned_at IS NULL OR last_scanned_at < NOW() - ($1::text || ' hours')::interval)
+       ORDER BY priority ASC LIMIT 8`,
+      [String(MANGA_HUB_SOURCE_SCAN_HOURS)]
+    );
+    if (!due.rows.length) return;
+    const result = await mangaHubScanSources(due.rows, { maxDetails: 30 });
+    for (const item of result.items || []) {
+      const fp = String(item.fingerprint || `${mangaHubNormalizeKey(item.title)}|${item.chapterNumber ?? 'title'}`);
+      await pool.query(
+        `INSERT INTO public.manga_hub_queue
+         (fingerprint,title,author,cover,description,tags,source_name,source_url,chapter,chapter_number,chapter_url)
+         VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11)
+         ON CONFLICT(fingerprint) DO UPDATE SET
+           author=COALESCE(NULLIF(EXCLUDED.author,''),manga_hub_queue.author),
+           cover=COALESCE(NULLIF(EXCLUDED.cover,''),manga_hub_queue.cover),
+           description=COALESCE(NULLIF(EXCLUDED.description,''),manga_hub_queue.description),
+           tags=CASE WHEN jsonb_array_length(EXCLUDED.tags)>0 THEN EXCLUDED.tags ELSE manga_hub_queue.tags END,
+           last_seen_at=NOW(),
+           source_name=EXCLUDED.source_name,
+           source_url=EXCLUDED.source_url,
+           chapter=EXCLUDED.chapter,
+           chapter_number=EXCLUDED.chapter_number,
+           chapter_url=EXCLUDED.chapter_url`,
+        [fp,item.title || 'Без названия',item.author || '',item.cover || '',item.description || '',
+          JSON.stringify(item.tags || []),item.source || '',item.sourceUrl || '',item.chapter || '',
+          item.chapterNumber ?? null,item.chapterUrl || '']
+      );
+    }
+    for (const source of due.rows) {
+      const sourceErrors = (result.errors || []).filter(e => String(e).startsWith(String(source.name)));
+      await pool.query(
+        'UPDATE public.manga_hub_sources SET last_scanned_at=NOW(),last_error=$2,updated_at=NOW() WHERE id=$1',
+        [source.id, sourceErrors.length ? sourceErrors.join(' | ').slice(0,2000) : null]
+      );
+    }
+    mangaHubLastScanSummary = {
+      scannedAt: new Date().toISOString(),
+      queued: (result.items || []).length,
+      errors: result.errors || []
+    };
+    console.log('[Manga Hub background scan]', JSON.stringify(mangaHubLastScanSummary));
+  } catch (err) {
+    console.error('[Manga Hub background scan]', err && err.message ? err.message : err);
+  } finally {
+    mangaHubWorkerRunning = false;
+  }
+}
+
+if (String(process.env.MANGA_HUB_AUTO_SCAN || 'true').trim().toLowerCase() !== 'false') {
+  setTimeout(() => {
+    mangaHubBackgroundTick().catch(err => console.error('[Manga Hub initial scan]', err));
+    const timer = setInterval(() => {
+      mangaHubBackgroundTick().catch(err => console.error('[Manga Hub scheduled scan]', err));
+    }, MANGA_HUB_WORKER_TICK_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+  }, 12_000);
+}
+
 // --- JSON 404 для всех неизвестных /api/* маршрутов ---
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'API endpoint not found' });
