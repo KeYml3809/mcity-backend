@@ -5486,7 +5486,7 @@ async function mangaHubEnqueueDownloadJob(item, options = {}) {
          source_url = EXCLUDED.source_url,
          cover = COALESCE(NULLIF(EXCLUDED.cover, ''), public.manga_hub_tracked.cover),
          manga_status = EXCLUDED.manga_status,
-         known_chapters = GREATEST(public.manga_hub_tracked.known_chapters, EXCLUDED.known_chapters),
+         known_chapters = CASE WHEN public.manga_hub_tracked.known_chapters > 5000 THEN EXCLUDED.known_chapters ELSE GREATEST(public.manga_hub_tracked.known_chapters, EXCLUDED.known_chapters) END,
          updated_at = NOW()`,
       [createdManga.id, createdManga.title, sourceName, sourceUrl, createdManga.cover || '', mangaStatus, totalChapters, autoSync]
     ).catch(() => {});
@@ -5577,7 +5577,72 @@ async function mangaHubVerifyChapterNumberFromPage(chapterUrl, expectedNum, excl
   }
 }
 
-async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, targetNum, prevChapterUrl) {
+// Загружаем нужную страницу пагинации списка глав (?page=N) для yamiko.me / mangashi.org / mangahub.ru
+async function mangaHubFetchPaginatedChaptersForTarget(parsedManga, chaptersByNum, targetNum, remoteTotalChapters) {
+  if (!parsedManga || !parsedManga.sourceUrl) return;
+  if (!parsedManga._visitedListPages) parsedManga._visitedListPages = new Set([parsedManga.sourceUrl]);
+
+  const candidatePageUrls = [];
+  const addPageUrl = (u) => {
+    const safe = mangaHubSafeUrl(u, parsedManga.sourceUrl);
+    if (safe && !parsedManga._visitedListPages.has(safe) && !candidatePageUrls.includes(safe)) {
+      candidatePageUrls.push(safe);
+    }
+  };
+
+  try {
+    const u = new URL(parsedManga.sourceUrl);
+    const host = u.hostname.toLowerCase();
+    const baseNoQuery = `${u.origin}${u.pathname}`;
+    const total = Number(remoteTotalChapters || parsedManga.totalChapters || 0);
+
+    // На yamiko.me список глав идёт от новых к старым по 30 глав на страницу (?page=1..N)
+    if (host.includes('yamiko') && total > 30 && total <= 5000) {
+      const perPage = 30;
+      const maxP = Math.ceil(total / perPage);
+      const estPage = Math.max(1, Math.min(maxP, Math.ceil((total - targetNum + 1) / perPage)));
+      addPageUrl(`${baseNoQuery}?page=${estPage}`);
+      if (estPage > 1) addPageUrl(`${baseNoQuery}?page=${estPage - 1}`);
+      if (estPage < maxP) addPageUrl(`${baseNoQuery}?page=${estPage + 1}`);
+    } else if (host.includes('mangashi') || host.includes('mangahub')) {
+      for (let p = 2; p <= 5; p++) {
+        addPageUrl(`${baseNoQuery}?page=${p}`);
+      }
+      if (host.includes('mangahub')) {
+        const slug = u.pathname.replace(/^\/title\//i, '').replace(/\/+$/, '');
+        if (slug && !slug.includes('/')) {
+          for (let p = 2; p <= 4; p++) {
+            addPageUrl(`${u.origin}/chapters/${slug}?page=${p}`);
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  for (const listUrl of candidatePageUrls.slice(0, 4)) {
+    if (chaptersByNum.has(targetNum)) break;
+    parsedManga._visitedListPages.add(listUrl);
+    try {
+      const fetched = await mangaHubFetchHtml(listUrl, parsedManga.sourceUrl);
+      const pageParsed = mangaHubExtractMangaFromPage(fetched.html, fetched.url, parsedManga.source);
+      for (const ch of (pageParsed?.chapters || [])) {
+        if (ch && ch.chapterNumber != null && Number.isFinite(Number(ch.chapterNumber))) {
+          const n = Math.floor(Number(ch.chapterNumber));
+          if (n >= 1 && n <= 5000 && !chaptersByNum.has(n)) {
+            chaptersByNum.set(n, { ...ch, chapterNumber: n });
+          }
+        }
+      }
+    } catch (_) {}
+  }
+}
+
+async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, targetNum, prevChapterUrl, remoteTotalChapters = 0) {
+  // 0. Если targetNum ещё нет в карте, пробуем сразу подгрузить нужную страницу пагинации (?page=N)
+  if (!chaptersByNum.has(targetNum)) {
+    await mangaHubFetchPaginatedChaptersForTarget(parsedManga, chaptersByNum, targetNum, remoteTotalChapters);
+  }
+
   // 1. Проверяем, есть ли уже нужный номер в собранном списке глав
   if (chaptersByNum.has(targetNum)) {
     const cand = chaptersByNum.get(targetNum);
@@ -5603,7 +5668,7 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
       // 2a. Извлекаем реальные URL глав из JSON-гидратации страницы предыдущей главы
       for (const jch of ymExtractChaptersFromEmbeddedJson(prevPage.html, prevPage.url)) {
         const n = Math.floor(Number(jch.chapterNumber));
-        if (n >= 1 && !chaptersByNum.has(n)) {
+        if (n >= 1 && n <= 5000 && !chaptersByNum.has(n)) {
           chaptersByNum.set(n, { chapter: jch.chapter, chapterNumber: n, chapterUrl: jch.chapterUrl });
         }
       }
@@ -5622,9 +5687,18 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
         }
       }
 
-      // 2b. Ищем ссылку с rel="next", текстом "Следующая" / "Вперёд" или с явным номером targetNum
+      // 2b. Ищем ссылку с rel="next", текстом "Следующая" / "Вперёд", с явным номером targetNum или иконкой-кнопкой главы
       const candidatesFromLinks = [];
+      const iconChapterLinks = [];
       const seenCandUrls = new Set();
+      const isYamikoPrev = /yamiko\.me/i.test(prevPage.url);
+      let prevMangaPrefix = '';
+      try {
+        const pu = new URL(prevPage.url);
+        const pm = pu.pathname.match(/^(\/(?:manga|title|comics|manhwa)\/[^/]+)/i);
+        if (pm) prevMangaPrefix = `${pu.origin}${pm[1]}`;
+      } catch (_) {}
+
       $('a[href]').each((_, el) => {
         const href = mangaHubSafeUrl($(el).attr('href'), prevPage.url);
         if (!href || href === prevPage.url || seenCandUrls.has(href)) return;
@@ -5632,7 +5706,7 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
         const rel = String($(el).attr('rel') || '').toLowerCase();
         const aria = String($(el).attr('aria-label') || $(el).attr('title') || '').toLowerCase();
 
-        const numFromLink = ymParseExplicitChapterNumber(label) ?? ymParseExplicitChapterNumber(href);
+        const numFromLink = ymParseExplicitChapterNumber(label) ?? (isYamikoPrev ? null : ymParseExplicitChapterNumber(href));
         if (numFromLink === targetNum) {
           seenCandUrls.add(href);
           candidatesFromLinks.unshift({ chapter: label || `Глава ${targetNum}`, chapterNumber: targetNum, chapterUrl: href });
@@ -5642,11 +5716,17 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
           if (numFromLink == null || numFromLink === targetNum) {
             seenCandUrls.add(href);
             candidatesFromLinks.push({ chapter: `Глава ${targetNum}`, chapterNumber: targetNum, chapterUrl: href });
+            return;
           }
+        }
+        // На случай кнопок-стрелок без текста (<a href="/manga/.../chapter/1610"><svg/></a>)
+        if (/\/(?:chapter|chapters|read)\/[^/]+$/i.test(href) && (!prevMangaPrefix || href.toLowerCase().startsWith(prevMangaPrefix.toLowerCase()))) {
+          seenCandUrls.add(href);
+          iconChapterLinks.push({ chapter: label || `Глава ${targetNum}`, chapterNumber: targetNum, chapterUrl: href });
         }
       });
 
-      for (const cand of candidatesFromLinks) {
+      for (const cand of [...candidatesFromLinks, ...iconChapterLinks.slice(0, 4)]) {
         const check = await mangaHubVerifyChapterNumberFromPage(cand.chapterUrl, targetNum, parsedManga.cover);
         if (check.ok) {
           const verified = {
@@ -5666,7 +5746,7 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
       for (const ch of (nearby?.chapters || [])) {
         if (ch.chapterNumber != null && Number.isFinite(Number(ch.chapterNumber))) {
           const n = Math.floor(Number(ch.chapterNumber));
-          if (n >= 1 && !chaptersByNum.has(n)) chaptersByNum.set(n, ch);
+          if (n >= 1 && n <= 5000 && !chaptersByNum.has(n)) chaptersByNum.set(n, ch);
         }
       }
       if (chaptersByNum.has(targetNum)) {
@@ -5686,7 +5766,7 @@ async function mangaHubFindNextSequentialChapter(parsedManga, chaptersByNum, tar
     } catch (_) {}
   }
 
-  // 3. Пробуем прямой URL по шаблону /manga/<slug>/chapter/<targetNum> и проверяем явный номер главы
+  // 3. Пробуем прямой URL по шаблону /manga/<slug>/chapter/<targetNum> (только если prevChapterUrl имел номер targetNum - 1)
   const directUrl = mangaHubBuildSequentialChapterUrl(parsedManga.sourceUrl, prevChapterUrl, targetNum);
   if (directUrl) {
     const check = await mangaHubVerifyChapterNumberFromPage(directUrl, targetNum, parsedManga.cover);
@@ -5739,11 +5819,9 @@ async function mangaHubRunSingleDownloadJob(job) {
       }
     }
 
-    const remoteTotalChapters = Math.max(
-      Number(parsed.totalChapters || 0),
-      rawChapters.length,
-      Array.from(chaptersByNum.keys()).reduce((m, n) => Math.max(m, n), 0)
-    );
+    const safeParsedTotal = Number(parsed.totalChapters || 0) <= 5000 ? Number(parsed.totalChapters || 0) : 0;
+    const maxIndexedNum = Array.from(chaptersByNum.keys()).filter(n => n <= 5000).reduce((m, n) => Math.max(m, n), 0);
+    const remoteTotalChapters = Math.max(safeParsedTotal, rawChapters.length, maxIndexedNum);
     const foundNumsSample = Array.from(chaptersByNum.keys()).sort((a, b) => a - b).slice(0, 8).join(', ');
     console.log(`[MangaHub Job Info] «${parsed.title}»: remoteTotal=${remoteTotalChapters}, parsedChapters=${rawChapters.length}, indexedNums=${chaptersByNum.size} [${foundNumsSample || 'пусто'}]`);
 
@@ -5776,7 +5854,7 @@ async function mangaHubRunSingleDownloadJob(job) {
          source_url = EXCLUDED.source_url,
          cover = COALESCE(NULLIF(EXCLUDED.cover, ''), public.manga_hub_tracked.cover),
          manga_status = EXCLUDED.manga_status,
-         known_chapters = GREATEST(public.manga_hub_tracked.known_chapters, EXCLUDED.known_chapters),
+         known_chapters = CASE WHEN public.manga_hub_tracked.known_chapters > 5000 THEN EXCLUDED.known_chapters ELSE GREATEST(public.manga_hub_tracked.known_chapters, EXCLUDED.known_chapters) END,
          last_synced_at = NOW(),
          last_error = NULL,
          updated_at = NOW()`,
@@ -5856,10 +5934,16 @@ async function mangaHubRunSingleDownloadJob(job) {
         continue;
       }
 
-      // Ищем строго главу expectedNum (без прыжков на 607-ю!)
-      const targetChap = await mangaHubFindNextSequentialChapter(parsed, chaptersByNum, expectedNum, prevChapterUrl);
+      // Ищем строго главу expectedNum (с подгрузкой нужной страницы пагинации ?page=N)
+      const targetChap = await mangaHubFindNextSequentialChapter(parsed, chaptersByNum, expectedNum, prevChapterUrl, remoteTotalChapters);
       if (!targetChap || !targetChap.chapterUrl) {
-        // Жёсткая остановка: следующей по порядку главы нет — НЕ перепрыгиваем!
+        // Если на самом источнике пропущена 1-2 главы (например после 43 сразу идёт 45, и 45 реально есть в списке) — не блокируем всю мангу навсегда!
+        if (chaptersByNum.has(expectedNum + 1) || chaptersByNum.has(expectedNum + 2)) {
+          console.warn(`[MangaHub SkipGap] «${mangaRecord.title}»: Глава ${expectedNum} отсутствует на источнике, но следующая найдена — продолжаем.`);
+          skippedCount++;
+          continue;
+        }
+        // Жёсткая остановка при большом разрыве (например 1 -> 311): НЕ перепрыгиваем!
         const sampleFound = Array.from(chaptersByNum.values()).slice(0, 4).map(c => `#${c.chapterNumber}:${c.chapterUrl}`).join(', ');
         console.warn(`[MangaHub Diag] ${mangaRecord.title} (${job.source_url}): не найдена Глава ${expectedNum}. prevUrl=${prevChapterUrl || 'null'}. Найдено глав=${chaptersByNum.size}. Примеры: ${sampleFound || 'нет'}`);
         stoppedAtMissingNum = expectedNum;
@@ -5978,7 +6062,7 @@ async function mangaHubRunSingleDownloadJob(job) {
       );
       await pool.query(
         `UPDATE public.manga_hub_tracked
-         SET known_chapters = GREATEST(known_chapters, $2), last_synced_at = NOW(), last_error = $3, updated_at = NOW()
+         SET known_chapters = CASE WHEN known_chapters > 5000 THEN $2 ELSE GREATEST(known_chapters, $2) END, last_synced_at = NOW(), last_error = $3, updated_at = NOW()
          WHERE manga_id = $1`,
         [mangaRecord.id, remoteTotalChapters, note ? note.slice(0, 1000) : null]
       ).catch(() => {});
@@ -6081,7 +6165,7 @@ async function mangaHubAutoSyncTrackedMangas() {
         const fetched = await mangaHubFetchHtml(row.source_url);
         let parsed = mangaHubExtractMangaFromPage(fetched.html, fetched.url, row.source_name);
         if (!parsed) continue;
-        const remoteCount = Math.max(parsed.totalChapters || 0, (parsed.chapters || []).length);
+        const remoteCount = Math.max((Number(parsed.totalChapters || 0) <= 5000 ? Number(parsed.totalChapters || 0) : 0), (parsed.chapters || []).length);
 
         // Проверяем целостность уже загруженных глав и наличие страниц строго по порядку 1..N
         const { rows: localChaps } = await pool.query(
@@ -6129,7 +6213,7 @@ async function mangaHubAutoSyncTrackedMangas() {
 
         await pool.query(
           `UPDATE public.manga_hub_tracked
-           SET known_chapters = GREATEST(known_chapters, $2), manga_status = $3,
+           SET known_chapters = CASE WHEN known_chapters > 5000 THEN $2 ELSE GREATEST(known_chapters, $2) END, manga_status = $3,
                last_synced_at = NOW(), last_error = NULL, updated_at = NOW()
            WHERE manga_id = $1`,
           [row.manga_id, remoteCount, parsed.status || row.manga_status || 'Онгоинг']
