@@ -2739,23 +2739,38 @@ async function syncMangaAndChapterToSupabaseGateway(mangaRecord, chapterRecord) 
       pages: Array.isArray(chapterRecord.pages) ? chapterRecord.pages : [],
       source_library: chapterRecord.source_library || 'MangaHub',
     };
+    const jsonHeaders = {
+      apikey: SUPABASE_GATEWAY_KEY,
+      Authorization: `Bearer ${SUPABASE_GATEWAY_KEY}`,
+      'Content-Type': 'application/json',
+      Prefer: 'return=representation',
+    };
     try {
-      const rc = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters?on_conflict=manga_id,chapter_number`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify([chapRow]),
+      const filterQs = `manga_id=eq.${encodeURIComponent(chapRow.manga_id)}&chapter_number=eq.${encodeURIComponent(String(chapRow.chapter_number))}`;
+      const patchRes = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters?${filterQs}`, {
+        method: 'PATCH',
+        headers: jsonHeaders,
+        body: JSON.stringify({ title: chapRow.title, pages: chapRow.pages }),
       });
-      if (!rc.ok) {
-        await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters?on_conflict=manga_id,chapter_number`, {
+      const patched = patchRes.ok ? await patchRes.json().catch(() => []) : [];
+      if (!Array.isArray(patched) || patched.length === 0) {
+        const insRes = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters`, {
           method: 'POST',
-          headers,
-          body: JSON.stringify([{
-            manga_id: chapRow.manga_id,
-            chapter_number: chapRow.chapter_number,
-            title: chapRow.title,
-            pages: chapRow.pages,
-          }]),
+          headers: jsonHeaders,
+          body: JSON.stringify([chapRow]),
         });
+        if (!insRes.ok) {
+          await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/chapters`, {
+            method: 'POST',
+            headers: jsonHeaders,
+            body: JSON.stringify([{
+              manga_id: chapRow.manga_id,
+              chapter_number: chapRow.chapter_number,
+              title: chapRow.title,
+              pages: chapRow.pages,
+            }]),
+          });
+        }
       }
     } catch (err) {
       console.warn('[Supabase Sync Chapter]:', err.message || err);
@@ -2958,10 +2973,7 @@ async function runVkArticlesImport({ ownerId = '', domain = '', serviceToken = '
         }
 
         const nextChapterNum = maxSeq + 1;
-        await pool.query(
-          `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library) VALUES ($1, $2, $3, $4::jsonb, 'VK Article') ON CONFLICT (manga_id, chapter_number) DO UPDATE SET title = EXCLUDED.title, pages = EXCLUDED.pages, source_library = 'VK Article'`,
-          [String(dbManga.id), nextChapterNum, entry.chapterTitle, JSON.stringify(tgPages)]
-        );
+        await mangaHubSaveChapterToDbAndSupabase(String(dbManga.id), dbManga.title, nextChapterNum, entry.chapterTitle, tgPages, 'VK Article');
 
         await pool
           .query(
@@ -5259,19 +5271,46 @@ async function mangaHubResolveOrCreateManga(parsedManga, chaptersCount) {
 async function mangaHubSaveChapterToDbAndSupabase(mangaId, mangaTitle, chapterSeq, chapterTitle, storedPages, sourceName) {
   const payloadPages = JSON.stringify(storedPages);
   const srcLib = sourceName || 'MangaHub';
-  await pool.query(
-    `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library)
-     VALUES ($1, $2, $3, $4::jsonb, $5)
-     ON CONFLICT (manga_id, chapter_number) DO UPDATE SET
-       title = EXCLUDED.title,
-       pages = EXCLUDED.pages,
-       source_library = EXCLUDED.source_library`,
-    [String(mangaId), Number(chapterSeq), chapterTitle, payloadPages, srcLib]
+  const mid = String(mangaId);
+  const chNum = Number(chapterSeq);
+
+  const existingByNum = await pool.query(
+    'SELECT id FROM public.chapters WHERE manga_id::text = $1 AND chapter_number = $2 LIMIT 1',
+    [mid, chNum]
   );
 
+  if (existingByNum.rows.length > 0) {
+    const existingId = String(existingByNum.rows[0].id);
+    try {
+      await pool.query(
+        `UPDATE public.chapters SET title = $2, pages = $3::jsonb, source_library = $4 WHERE id::text = $1`,
+        [existingId, chapterTitle, payloadPages, srcLib]
+      );
+    } catch (_) {
+      await pool.query(
+        `UPDATE public.chapters SET title = $2, pages = $3::jsonb WHERE id::text = $1`,
+        [existingId, chapterTitle, payloadPages]
+      );
+    }
+  } else {
+    try {
+      await pool.query(
+        `INSERT INTO public.chapters (manga_id, chapter_number, title, pages, source_library)
+         VALUES ($1, $2, $3, $4::jsonb, $5)`,
+        [mid, chNum, chapterTitle, payloadPages, srcLib]
+      );
+    } catch (_) {
+      await pool.query(
+        `INSERT INTO public.chapters (manga_id, chapter_number, title, pages)
+         VALUES ($1, $2, $3, $4::jsonb)`,
+        [mid, chNum, chapterTitle, payloadPages]
+      );
+    }
+  }
+
   const countRes = await pool.query(
-    'UPDATE public.mangas SET chapters_count = (SELECT COUNT(*)::int FROM public.chapters WHERE manga_id = $1) WHERE id = $1 RETURNING chapters_count',
-    [String(mangaId)]
+    'UPDATE public.mangas SET chapters_count = (SELECT COUNT(*)::int FROM public.chapters WHERE manga_id::text = $1) WHERE id::text = $1 RETURNING chapters_count',
+    [mid]
   );
   const realCount = countRes.rows[0] ? Number(countRes.rows[0].chapters_count || 0) : undefined;
 
@@ -5602,7 +5641,7 @@ async function mangaHubRunSingleDownloadJob(job) {
     let parsed = mangaHubExtractMangaFromPage(fetched.html, fetched.url, job.source_name || mangaHubDetectSourceName(fetched.url));
     if (!parsed) throw new Error('Не удалось распознать карточку манги на странице источника');
 
-    parsed = await mangaHubExpandChapterList(parsed, { maxChapterPages: 40 });
+    parsed = await mangaHubExpandChapterList(parsed, { maxChapterPages: 6 });
     const rawChapters = Array.isArray(parsed.chapters) ? parsed.chapters : [];
 
     // Индексируем найденные главы по целому номеру
