@@ -4578,7 +4578,7 @@ async function mangaHubBackgroundTick() {
            manga_status=CASE WHEN EXCLUDED.manga_status<>'Неизвестно' THEN EXCLUDED.manga_status ELSE manga_hub_queue.manga_status END`,
         [fp,item.title || 'Без названия',item.author || '',item.cover || '',item.description || '',
           JSON.stringify(item.tags || []),item.source || '',item.sourceUrl || '',item.chapter || '',
-          item.chapterNumber ?? null,item.chapterUrl || '',item.totalChapters || 0,item.status || 'Неизвестно']
+          item.chapterNumber ?? null,item.chapterUrl || '',item.totalChapters || 0,item.mangaStatus || 'Неизвестно']
       );
     }
     for (const source of due.rows) {
