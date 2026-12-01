@@ -4147,8 +4147,11 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     const label = mangaHubNormalizeText($(el).text());
     const href = mangaHubSafeUrl($(el).attr('href'), pageUrl);
     if (!href || !mangaHubLooksLikeChapter(label, href)) return;
-    const numberMatch = `${label} ${href}`.match(/(?:глава|том|chapter|chap\.?|ch\.?|episode|эпизод)[\s_\-/№#:]*(\d+(?:[.,]\d+)?)/i);
-    const chapterNumber = numberMatch ? Number(numberMatch[1].replace(',', '.')) : null;
+    const labelNumber = label.match(/(?:глава|том|chapter|chap\\.?|ch\\.?|episode|эпизод)[\\s_\\-/№#]*(\\d+(?:[.,]\\d+)?)/i);
+    const slugNumber = href.match(/(?:chapter|chap|episode)[-_](\\d+(?:[.,]\\d+)?)(?:[/?#-]|$)/i);
+    const firstChapter = /(?:с|читать)\\s+первой\\s+глав/i.test(label);
+    const chapterNumber = labelNumber ? Number(labelNumber[1].replace(',', '.'))
+      : (slugNumber ? Number(slugNumber[1].replace(',', '.')) : (firstChapter ? 1 : null));
     const chapterTitle = label || (chapterNumber !== null ? `Глава ${chapterNumber}` : 'Новая глава');
     const key = chapterNumber !== null ? `n:${chapterNumber}` : href;
     if (!chapterMap.has(key)) chapterMap.set(key, { chapter: chapterTitle, chapterNumber, chapterUrl: href });
@@ -4162,8 +4165,11 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
   const statusText = mangaHubNormalizeText($('body').text());
   const status = /заверш[её]н|completed|finished|полностью заверш/i.test(statusText) ? 'completed'
     : /онгоинг|продолжается|ongoing|выпускается|в процессе/i.test(statusText) ? 'ongoing' : 'unknown';
+  const totalMatch = statusText.match(/(\\d{1,5})\\s*(?:глав(?:а|ы)?|chapters?)/i);
+  const totalChapters = totalMatch ? Number(totalMatch[1]) : chapters.length;
   return {
     title,
+    totalChapters,
     status,
     author,
     cover: cover || '',
@@ -4174,6 +4180,41 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     url: pageUrl,
     chapters,
   };
+}
+
+async function mangaHubExpandChapterList(item, options = {}) {
+  if (!item || !Array.isArray(item.chapters) || !item.chapters.length) return item;
+  const host = (() => { try { return new URL(item.sourceUrl).hostname; } catch (_) { return ''; } })();
+  if (!host.includes('yamiko')) return item;
+  const target = Math.min(1000, Math.max(item.chapters.length, Number(item.totalChapters) || item.chapters.length));
+  const maxPages = Math.max(1, Math.min(100, Number(options.maxChapterPages) || 80));
+  const byUrl = new Map(item.chapters.filter(x => x.chapterUrl).map(x => [x.chapterUrl, x]));
+  const visited = new Set();
+  const pending = Array.from(byUrl.keys());
+  let pagesRead = 0;
+  while (pending.length && pagesRead < maxPages && byUrl.size < target) {
+    const url = pending.shift();
+    if (!url || visited.has(url)) continue;
+    visited.add(url);
+    try {
+      const page = await mangaHubFetchHtml(url);
+      const nearby = mangaHubExtractMangaFromPage(page.html, page.url, item.source);
+      pagesRead++;
+      for (const chapter of (nearby?.chapters || [])) {
+        if (!chapter.chapterUrl || byUrl.has(chapter.chapterUrl)) continue;
+        byUrl.set(chapter.chapterUrl, chapter);
+        if (!visited.has(chapter.chapterUrl)) pending.push(chapter.chapterUrl);
+      }
+    } catch (_) {}
+    if (pending.length && byUrl.size < target) await new Promise(resolve => setTimeout(resolve, 180));
+  }
+  item.chapters = Array.from(byUrl.values()).sort((a,b) => {
+    if (a.chapterNumber == null && b.chapterNumber == null) return a.chapter.localeCompare(b.chapter, 'ru');
+    if (a.chapterNumber == null) return 1;
+    if (b.chapterNumber == null) return -1;
+    return a.chapterNumber - b.chapterNumber;
+  });
+  return item;
 }
 
 function mangaHubCandidateLinks(html, pageUrl, query = '') {
@@ -4238,8 +4279,9 @@ async function mangaHubScanSources(sources, options = {}) {
           detailsRead++;
           try {
             const fetched = await mangaHubFetchHtml(candidate.url);
-            const item = mangaHubExtractMangaFromPage(fetched.html, fetched.url, sourceName);
+            let item = mangaHubExtractMangaFromPage(fetched.html, fetched.url, sourceName);
             if (!item) continue;
+            item = await mangaHubExpandChapterList(item, { maxChapterPages: 80 });
             const titleKey = mangaHubNormalizeKey(item.title);
             if (titleKey && !seenTitles.has(`${sourceName}:${titleKey}`)) {
               seenTitles.add(`${sourceName}:${titleKey}`);
@@ -4309,8 +4351,9 @@ app.post('/api/manga-hub/search', async (req, res) => {
             for (const candidate of candidates.slice(0, 6)) {
               try {
                 const detail = await mangaHubFetchHtml(candidate.url);
-                const item = mangaHubExtractMangaFromPage(detail.html, detail.url, mangaHubNormalizeText(source.name) || new URL(sourceUrl).hostname);
+                let item = mangaHubExtractMangaFromPage(detail.html, detail.url, mangaHubNormalizeText(source.name) || new URL(sourceUrl).hostname);
                 if (item && mangaHubNormalizeKey(item.title).includes(mangaHubNormalizeKey(query))) {
+                  item = await mangaHubExpandChapterList(item, { maxChapterPages: 80 });
                   results.push({ ...item, sourceUrl: item.sourceUrl, url: item.sourceUrl });
                 }
               } catch (e) { errors.push(`${source?.name || 'Источник'}: ${e.message || e}`); }
