@@ -4142,6 +4142,14 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     const tag = mangaHubNormalizeText($(el).text()).replace(/^#/, '');
     if (tag && tag.length <= 40 && !tags.includes(tag) && tags.length < 20) tags.push(tag);
   });
+  const altTitles = [];
+  $('[class*="alt-title"], [class*="alternative"], [class*="other-name"], [itemprop="alternateName"]').each((_, el) => {
+    const raw = mangaHubNormalizeText($(el).text());
+    for (const value of raw.split(/[|;,]+/)) {
+      const clean = value.trim();
+      if (clean && clean.length <= 160 && mangaHubNormalizeKey(clean) !== mangaHubNormalizeKey(title) && !altTitles.some(x => mangaHubNormalizeKey(x) === mangaHubNormalizeKey(clean))) altTitles.push(clean);
+    }
+  });
   const chapterMap = new Map();
   $('a[href]').each((_, el) => {
     const label = mangaHubNormalizeText($(el).text());
@@ -4160,6 +4168,7 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     cover: cover || '',
     description,
     tags,
+    altTitles,
     source: sourceName,
     sourceUrl: pageUrl,
     url: pageUrl,
@@ -4377,6 +4386,7 @@ async function persistMangaHubScanItems(items) {
       cover: item.cover || '',
       description: mangaHubNormalizeText(item.description).slice(0, 5000),
       tags: Array.isArray(item.tags) ? item.tags.slice(0, 30) : [],
+      altTitles: Array.isArray(item.altTitles) ? item.altTitles.map(x => mangaHubNormalizeText(x)).filter(Boolean).slice(0, 12) : [],
       source: mangaHubNormalizeText(item.source).slice(0, 200),
       sourceUrl,
       chapter,
@@ -4502,6 +4512,14 @@ async function ensureMangaHubAutomationTables() {
       last_error TEXT NOT NULL DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS public.manga_hub_catalog_aliases (
+      normalized_alias TEXT PRIMARY KEY,
+      alias TEXT NOT NULL,
+      manga_id TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
   await pool.query(`
