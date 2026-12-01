@@ -4143,6 +4143,9 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     if (tag && tag.length <= 40 && !tags.includes(tag) && tags.length < 20) tags.push(tag);
   });
   const chapterMap = new Map();
+  const heading = mangaHubNormalizeText($('h1').first().text());
+  const headingNumber = heading.match(/(?:глава|том|chapter|chap\.?|ch\.?|episode|эпизод)\s*[-№#:]?\s*(\d+(?:[.,]\d+)?)/i);
+  if (headingNumber) chapterMap.set(`current:${pageUrl}`, { chapter: heading, chapterNumber: Number(headingNumber[1].replace(',', '.')), chapterUrl: pageUrl });
   $('a[href]').each((_, el) => {
     const label = mangaHubNormalizeText($(el).text());
     const href = mangaHubSafeUrl($(el).attr('href'), pageUrl);
@@ -4151,7 +4154,7 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     const slugNumber = href.match(/(?:chapter|chap|episode)[-_](\d+(?:[.,]\d+)?)(?:[/?#-]|$)/i);
     const firstChapter = /(?:с|читать)\s+первой\s+глав/i.test(label);
     const chapterNumber = labelNumber ? Number(labelNumber[1].replace(',', '.'))
-      : (slugNumber ? Number(slugNumber[1].replace(',', '.')) : (firstChapter ? 1 : null));
+      : (slugNumber ? Number(slugNumber[1].replace(',', '.')) : null);
     const chapterTitle = label || (chapterNumber !== null ? `Глава ${chapterNumber}` : 'Новая глава');
     const key = chapterNumber !== null ? `n:${chapterNumber}` : href;
     if (!chapterMap.has(key)) chapterMap.set(key, { chapter: chapterTitle, chapterNumber, chapterUrl: href });
@@ -4201,9 +4204,10 @@ async function mangaHubExpandChapterList(item, options = {}) {
       const nearby = mangaHubExtractMangaFromPage(page.html, page.url, item.source);
       pagesRead++;
       for (const chapter of (nearby?.chapters || [])) {
-        if (!chapter.chapterUrl || byUrl.has(chapter.chapterUrl)) continue;
-        byUrl.set(chapter.chapterUrl, chapter);
-        if (!visited.has(chapter.chapterUrl)) pending.push(chapter.chapterUrl);
+        if (!chapter.chapterUrl) continue;
+        const prior = byUrl.get(chapter.chapterUrl);
+        if (!prior || (prior.chapterNumber == null && chapter.chapterNumber != null)) byUrl.set(chapter.chapterUrl, chapter);
+        if (!prior && !visited.has(chapter.chapterUrl)) pending.push(chapter.chapterUrl);
       }
     } catch (_) {}
     if (pending.length && byUrl.size < target) await new Promise(resolve => setTimeout(resolve, 180));
