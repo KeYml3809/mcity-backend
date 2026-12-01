@@ -4390,8 +4390,10 @@ async function ensureMangaHubTables() {
     CREATE TABLE IF NOT EXISTS public.manga_hub_sources (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL UNIQUE,
       enabled BOOLEAN NOT NULL DEFAULT TRUE, priority INTEGER NOT NULL DEFAULT 50,
+      scan_interval_minutes INTEGER NOT NULL DEFAULT 360,
       last_scanned_at TIMESTAMPTZ, last_error TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE public.manga_hub_sources ADD COLUMN IF NOT EXISTS scan_interval_minutes INTEGER NOT NULL DEFAULT 360;
     CREATE TABLE IF NOT EXISTS public.manga_hub_queue (
       fingerprint TEXT PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '',
       cover TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
@@ -4440,8 +4442,8 @@ app.put('/api/manga-hub/sources', async (req,res) => {
     const list=Array.isArray(req.body?.sources)?req.body.sources:[];
     for(const x of list.slice(0,30)){
       const url=mangaHubSafeUrl(x.url); if(!url) continue;
-      await pool.query('INSERT INTO public.manga_hub_sources(id,name,url,enabled,priority) VALUES($1,$2,$3,$4,$5) ON CONFLICT(url) DO UPDATE SET name=EXCLUDED.name,enabled=EXCLUDED.enabled,priority=EXCLUDED.priority,updated_at=NOW()',
-      [mangaHubSourceId(url),mangaHubNormalizeText(x.name)||new URL(url).hostname,url,x.enabled!==false,Number(x.priority)||50]);
+      await pool.query('INSERT INTO public.manga_hub_sources(id,name,url,enabled,priority,scan_interval_minutes) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(url) DO UPDATE SET name=EXCLUDED.name,enabled=EXCLUDED.enabled,priority=EXCLUDED.priority,scan_interval_minutes=EXCLUDED.scan_interval_minutes,updated_at=NOW()',
+      [mangaHubSourceId(url),mangaHubNormalizeText(x.name)||new URL(url).hostname,url,x.enabled!==false,Number(x.priority)||50,Math.max(60,Math.min(10080,Number(x.scanIntervalMinutes||x.scan_interval_minutes)||360))]);
     }
     const q=await pool.query('SELECT * FROM public.manga_hub_sources ORDER BY priority,name');
     res.json({success:true,sources:q.rows});
@@ -4532,9 +4534,9 @@ async function mangaHubBackgroundTick() {
     await ensureMangaHubTables();
     const due = await pool.query(
       `SELECT * FROM public.manga_hub_sources
-       WHERE enabled=TRUE AND (last_scanned_at IS NULL OR last_scanned_at < NOW() - ($1::text || ' hours')::interval)
+       WHERE enabled=TRUE AND (last_scanned_at IS NULL OR last_scanned_at < NOW() - (COALESCE(scan_interval_minutes,$1)::text || ' minutes')::interval)
        ORDER BY priority ASC LIMIT 8`,
-      [String(MANGA_HUB_SOURCE_SCAN_HOURS)]
+      [MANGA_HUB_SOURCE_SCAN_HOURS * 60]
     );
     if (!due.rows.length) return;
     const result = await mangaHubScanSources(due.rows, { maxDetails: 30 });
