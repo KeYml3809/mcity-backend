@@ -4147,9 +4147,9 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
     const label = mangaHubNormalizeText($(el).text());
     const href = mangaHubSafeUrl($(el).attr('href'), pageUrl);
     if (!href || !mangaHubLooksLikeChapter(label, href)) return;
-    const labelNumber = label.match(/(?:глава|том|chapter|chap\\.?|ch\\.?|episode|эпизод)[\\s_\\-/№#]*(\\d+(?:[.,]\\d+)?)/i);
-    const slugNumber = href.match(/(?:chapter|chap|episode)[-_](\\d+(?:[.,]\\d+)?)(?:[/?#-]|$)/i);
-    const firstChapter = /(?:с|читать)\\s+первой\\s+глав/i.test(label);
+    const labelNumber = label.match(/(?:глава|том|chapter|chap\.?|ch\.?|episode|эпизод)[\s_\-/№#]*(\d+(?:[.,]\d+)?)/i);
+    const slugNumber = href.match(/(?:chapter|chap|episode)[-_](\d+(?:[.,]\d+)?)(?:[/?#-]|$)/i);
+    const firstChapter = /(?:с|читать)\s+первой\s+глав/i.test(label);
     const chapterNumber = labelNumber ? Number(labelNumber[1].replace(',', '.'))
       : (slugNumber ? Number(slugNumber[1].replace(',', '.')) : (firstChapter ? 1 : null));
     const chapterTitle = label || (chapterNumber !== null ? `Глава ${chapterNumber}` : 'Новая глава');
@@ -4165,7 +4165,7 @@ function mangaHubExtractMangaFromPage(html, pageUrl, sourceName) {
   const statusText = mangaHubNormalizeText($('body').text());
   const status = /заверш[её]н|completed|finished|полностью заверш/i.test(statusText) ? 'completed'
     : /онгоинг|продолжается|ongoing|выпускается|в процессе/i.test(statusText) ? 'ongoing' : 'unknown';
-  const totalMatch = statusText.match(/(\\d{1,5})\\s*(?:глав(?:а|ы)?|chapters?)/i);
+  const totalMatch = statusText.match(/(\d{1,5})\s*(?:глав(?:а|ы)?|chapters?)/i);
   const totalChapters = totalMatch ? Number(totalMatch[1]) : chapters.length;
   return {
     title,
