@@ -4213,7 +4213,7 @@ async function mangaHubExpandChapterList(item, options = {}) {
   if (!host.includes('yamiko') && !host.includes('mangashi') && !host.includes('mangahub')) return item;
   const knownTotal = Number(item.totalChapters) || 0;
   const target = Math.min(1000, knownTotal > 0 ? Math.max(item.chapters.length, knownTotal) : 500);
-  const maxPages = Math.max(1, Math.min(100, Number(options.maxChapterPages) || 80));
+  const maxPages = Math.max(1, Math.min(400, Number(options.maxChapterPages) || 80));
   const byUrl = new Map(item.chapters.filter(x => x.chapterUrl).map(x => [x.chapterUrl, x]));
   const visited = new Set();
   const pending = Array.from(byUrl.keys());
@@ -4383,7 +4383,7 @@ app.post('/api/manga-hub/search', async (req, res) => {
                 const detail = await mangaHubFetchHtml(candidate.url);
                 let item = mangaHubExtractMangaFromPage(detail.html, detail.url, mangaHubNormalizeText(source.name) || new URL(sourceUrl).hostname);
                 if (item && mangaHubNormalizeKey(item.title).includes(mangaHubNormalizeKey(query))) {
-                  item = await mangaHubExpandChapterList(item, { maxChapterPages: 80 });
+                  item = await mangaHubExpandChapterList(item, { maxChapterPages: 350 });
                   results.push({ ...item, sourceUrl: item.sourceUrl, url: item.sourceUrl });
                 }
               } catch (e) { errors.push(`${source?.name || 'Источник'}: ${e.message || e}`); }
