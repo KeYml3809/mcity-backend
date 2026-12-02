@@ -1,26 +1,15 @@
-# MCity Manga Backend
+# MCity — Сервер 1 (Основной бэкенд сайта)
 
-Этот архив содержит готовый бэкенд для сайта MCity Manga (профили, лайки с кулдауном 3 часа, система карточек от D до SS).
+Отвечает за сайт, пользователей, профили, карты, Алтарь Шута, Лавку, чат, шлюз Supabase и раздачу картинок (`/api/proxy-image` с поддержкой 4 ботов).
+Все тяжёлые загрузки (`/api/upload-page`, `/api/upload-animation`, `/api/manga-hub/*`, VK/Yamiko импорт) прозрачно перенаправляются на **Сервер 2**.
 
-## Как запустить и развернуть (даже если вы новичок):
-
-1. **База данных (Supabase):**
-   - Зайдите в ваш проект на Supabase.
-   - Откройте вкладку **SQL Editor**.
-   - Скопируйте содержимое файла `schema.sql` и нажмите **Run**, чтобы создать таблицы.
-   - Скопируйте строку подключения к БД из настроек (Connection String -> URI).
-
-2. **Загрузка на GitHub:**
-   - Распакуйте этот архив в папку на компьютере.
-   - Создайте новый репозиторий на GitHub и загрузите туда эти файлы (`server.js`, `package.json`, `schema.sql`).
-
-3. **Бесплатный хостинг (Render.com):**
-   - Зайдите на [render.com](https://render.com) (можно войти через GitHub).
-   - Нажмите **New -> Web Service** и выберите ваш репозиторий.
-   - Укажите:
-     - **Build Command:** `npm install`
-     - **Start Command:** `node server.js`
-   - В разделе **Environment Variables** добавьте переменную:
-     - Ключ: `DATABASE_URL`
-     - Значение: ваша строка подключения из Supabase (из пункта 1).
-   - Нажмите **Create Web Service**. Готово! Ваш сервер получит ссылку вида `https://...onrender.com`.
+## Переменные окружения на Render (Сервер 1)
+- `DATABASE_URL` — строка подключения PostgreSQL (Supabase)
+- `UPLOAD_WORKER_URL` — адрес Сервера 2 (например, `https://mcity-uploader.onrender.com`)
+- `WORKER_SECRET` — секретный ключ (такой же, как на Сервере 2)
+- `TELEGRAM_BOT_TOKEN` — токен Бота №1 (основной)
+- `TELEGRAM_BOT_TOKEN_2` — токен Бота №2
+- `TELEGRAM_BOT_TOKEN_3` — токен Бота №3
+- `TELEGRAM_BOT_TOKEN_4` — токен Бота №4
+- `TELEGRAM_STORAGE_CHAT_ID` — ID канала-хранилища (резерв)
+- `BREVO_API_KEY`, `BREVO_SENDER_EMAIL` — для сброса пароля (как и раньше)
