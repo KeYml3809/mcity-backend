@@ -7,6 +7,7 @@ const crypto = require("crypto");
 const cheerio = require("cheerio");
 const { Pool } = require("pg");
 require("dotenv").config();
+const { createTelegramMiniAppRouter } = require("./telegram-mini-app");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -1106,6 +1107,13 @@ function toPublicSessionUser(rec) {
   const { _passwordHash, _sourceTable, ...pub } = rec;
   return pub;
 }
+
+app.use("/api/telegram", createTelegramMiniAppRouter({
+  pool,
+  findAuthUserAcrossTables,
+  verifyPasswordMatch,
+  toPublicSessionUser,
+}));
 
 app.post("/api/register", async (req, res) => {
   try {
