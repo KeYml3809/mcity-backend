@@ -301,12 +301,14 @@ app.delete('/api/friends/:targetId', async (req, res) => {
   }
 });
 
-// --- Пул из 4 Telegram-ботов (Round-Robin + привязка file_id к боту через &bot=N) ---
+// --- Пул из 6 Telegram-ботов (Round-Robin + привязка file_id к боту через &bot=N) ---
 const TG_BOT_TOKENS = [
   process.env.TELEGRAM_BOT_TOKEN || process.env.BOT_TOKEN || '',
   process.env.TELEGRAM_BOT_TOKEN_2 || '',
   process.env.TELEGRAM_BOT_TOKEN_3 || '',
   process.env.TELEGRAM_BOT_TOKEN_4 || '',
+  process.env.TELEGRAM_BOT_TOKEN_5 || process.env.TELEGRAM_LINK_BOT_TOKEN_1 || '',
+  process.env.TELEGRAM_BOT_TOKEN_6 || process.env.TELEGRAM_LINK_BOT_TOKEN_2 || '',
 ].map((t) => String(t || '').trim());
 
 const TG_ACTIVE_BOTS = TG_BOT_TOKENS
@@ -627,7 +629,7 @@ app.get('/api/proxy-image', async (req, res) => {
       return res.status(404).json({ error: 'Local file not found' });
     }
 
-    const requestedBotIdx = Math.max(1, Math.min(4, Number(req.query.bot) || 1));
+    const requestedBotIdx = Math.max(1, Math.min(TG_BOT_TOKENS.length, Number(req.query.bot) || 1));
     const botToken = getTelegramBotTokenByIndex(requestedBotIdx);
     if (!botToken) {
       return res.status(404).json({ error: 'Telegram bot token is not configured on backend' });
