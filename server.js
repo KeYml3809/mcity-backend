@@ -2554,19 +2554,93 @@ app.post('/api/db/query', async (req, res) => {
 });
 
 // ============================================================================
-// ИМПОРТ ГЛАВЫ ПО ССЫЛКЕ ЧЕРЕЗ PLAYWRIGHT BROWSER PROXY (ОБХОД CLOUDFLARE / SPA)
+// ИМПОРТ ГЛАВЫ ИЛИ ВСЕГО ТАЙТЛА (АВТО-СВЕРКА С БД И ДОКАЧКА НЕДОСТАЮЩИХ ГЛАВ)
 // ============================================================================
+function looksLikeMangaTitleUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    if (!['http:', 'https:'].includes(u.protocol)) return false;
+    const lowerPath = u.pathname.replace(/\/+$/, '').toLowerCase();
+    const qs = u.search.toLowerCase();
+
+    // Если в URL явно есть признаки конкретной главы — обрабатываем как одиночную главу
+    if (
+      /\/(?:chapter|chapters|ch|glava|read|reader|episode|ep)[\/_-]?[^/]+/i.test(lowerPath) ||
+      /\/v\d+\/c\d+/i.test(lowerPath) ||
+      /\/c\d+(?:[.-]\d+)?$/i.test(lowerPath) ||
+      /(?:^|[?&])(?:chapter|ch|glava|episode)=/i.test(qs)
+    ) {
+      return false;
+    }
+
+    // Признаки ссылки на страницу самого тайтла (/manga/<slug>, /title/<slug>, /comics/<slug> и т.д.)
+    return /^\/(?:manga|title|titles|comics|comic|manhwa|manhua|book|series|work|ru)\/[^/]+$/i.test(lowerPath);
+  } catch (_) {
+    return false;
+  }
+}
+
 app.post('/api/import-chapter', async (req, res) => {
   try {
+    const targetUrl = String(req.body?.url || '').trim();
+    if (!targetUrl) {
+      return res.status(400).json({ success: false, error: 'Не указан url главы или тайтла' });
+    }
+
+    // Если в строку «добавить главу» вставили ссылку на ТАЙТЛ — отправляем его в mcity-uploader
+    // на автоматический поиск глав, сверку с БД и фоновую докачку всех недостающих глав ботами #4-#6
+    if (looksLikeMangaTitleUrl(targetUrl) && UPLOAD_WORKER_URL) {
+      const workerHeaders = { 'Content-Type': 'application/json' };
+      if (WORKER_SECRET) workerHeaders['X-Worker-Secret'] = WORKER_SECRET;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 75000);
+      let workerRes;
+      try {
+        workerRes = await fetch(`${UPLOAD_WORKER_URL}/api/manga-hub/downloads/enqueue`, {
+          method: 'POST',
+          headers: workerHeaders,
+          body: JSON.stringify({
+            sourceUrl: targetUrl,
+            url: targetUrl,
+            mangaId: req.body?.mangaId || req.body?.manga_id || '',
+            autoSync: true,
+          }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const enqueueData = await workerRes.json().catch(() => null);
+      if (!workerRes.ok || !enqueueData || !enqueueData.success) {
+        return res.status(workerRes.status || 502).json({
+          success: false,
+          error: enqueueData?.error || `Ошибка постановки тайтла в авто-докачку (HTTP ${workerRes.status})`,
+        });
+      }
+
+      const job = Array.isArray(enqueueData.jobs) ? enqueueData.jobs[0] : null;
+      const manga = Array.isArray(enqueueData.mangas) ? enqueueData.mangas[0] : null;
+      const titleLabel = manga?.title || job?.title || targetUrl;
+      console.log(`[Import-Chapter -> Title Sync] Тайтл «${titleLabel}» (${targetUrl}) поставлен в очередь докачки недостающих глав (job=${job?.id || 'none'})`);
+
+      return res.json({
+        success: true,
+        mode: 'title-auto-sync',
+        queued: true,
+        manga,
+        job,
+        pages: [],
+        message: `Тайтл «${titleLabel}» поставлен в авто-докачку недостающих глав. Боты #4–#6 сверят главы с БД и загрузят отсутствующие в фоне.`,
+      });
+    }
+
     if (!BROWSER_PROXY_URL) {
       return res.status(503).json({
         success: false,
         error: 'BROWSER_PROXY_URL не задан в переменных окружения сервера',
       });
-    }
-    const targetUrl = String(req.body?.url || '').trim();
-    if (!targetUrl) {
-      return res.status(400).json({ success: false, error: 'Не указан url главы' });
     }
 
     const headers = { 'Content-Type': 'application/json' };
@@ -2599,8 +2673,8 @@ app.post('/api/import-chapter', async (req, res) => {
     return res.status(500).json({
       success: false,
       error: err.name === 'AbortError'
-        ? 'Превышено время ожидания прокси-контейнера (75с)'
-        : (err.message || 'Ошибка связи с прокси-контейнером'),
+        ? 'Превышено время ожидания (75с)'
+        : (err.message || 'Ошибка связи с сервером импорта'),
     });
   }
 });
