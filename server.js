@@ -95,7 +95,13 @@ function uploadBannerMiddleware(req, res, next) {
 app.get('/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
-    res.json({ ok: true, role: 'main-site', botsCount: TG_ACTIVE_BOTS.length, workerConfigured: Boolean(UPLOAD_WORKER_URL) });
+    res.json({
+      ok: true,
+      role: 'main-site',
+      botsCount: TG_ACTIVE_BOTS.length,
+      workerConfigured: Boolean(UPLOAD_WORKER_URL),
+      browserProxyConfigured: Boolean(BROWSER_PROXY_URL),
+    });
   } catch (err) {
     console.error('GET /health:', err);
     res.status(500).json({ ok: false, error: 'Database connection error' });
@@ -450,9 +456,11 @@ async function resolveTelegramFilePath(botToken, botIndex, rawFileId) {
   return { ok: true, filePath: infoJson.result.file_path };
 }
 
-// --- Связка с вспомогательным сервером загрузок (Сервер 2) ---
+// --- Связка с вспомогательным сервером загрузок (Сервер 2) и Browser Proxy (Playwright VPS) ---
 const UPLOAD_WORKER_URL = String(process.env.UPLOAD_WORKER_URL || '').trim().replace(/\/+$/, '');
 const WORKER_SECRET = String(process.env.WORKER_SECRET || '').trim();
+const BROWSER_PROXY_URL = String(process.env.BROWSER_PROXY_URL || '').trim().replace(/\/+$/, '');
+const BROWSER_PROXY_SECRET = String(process.env.BROWSER_PROXY_SECRET || '').trim();
 
 async function forwardToUploadWorker(req, res) {
   if (!UPLOAD_WORKER_URL) {
@@ -2546,6 +2554,58 @@ app.post('/api/db/query', async (req, res) => {
 });
 
 // ============================================================================
+// ИМПОРТ ГЛАВЫ ПО ССЫЛКЕ ЧЕРЕЗ PLAYWRIGHT BROWSER PROXY (ОБХОД CLOUDFLARE / SPA)
+// ============================================================================
+app.post('/api/import-chapter', async (req, res) => {
+  try {
+    if (!BROWSER_PROXY_URL) {
+      return res.status(503).json({
+        success: false,
+        error: 'BROWSER_PROXY_URL не задан в переменных окружения сервера',
+      });
+    }
+    const targetUrl = String(req.body?.url || '').trim();
+    if (!targetUrl) {
+      return res.status(400).json({ success: false, error: 'Не указан url главы' });
+    }
+
+    const headers = { 'Content-Type': 'application/json' };
+    if (BROWSER_PROXY_SECRET) headers['X-Proxy-Secret'] = BROWSER_PROXY_SECRET;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 75000);
+    let proxyRes;
+    try {
+      proxyRes = await fetch(`${BROWSER_PROXY_URL}/api/import-chapter`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ url: targetUrl }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const data = await proxyRes.json().catch(() => null);
+    if (!proxyRes.ok || !data) {
+      return res.status(proxyRes.status || 502).json({
+        success: false,
+        error: data?.error || `Ошибка прокси-контейнера (HTTP ${proxyRes.status})`,
+      });
+    }
+    return res.json(data);
+  } catch (err) {
+    console.error('POST /api/import-chapter:', err.message || err);
+    return res.status(500).json({
+      success: false,
+      error: err.name === 'AbortError'
+        ? 'Превышено время ожидания прокси-контейнера (75с)'
+        : (err.message || 'Ошибка связи с прокси-контейнером'),
+    });
+  }
+});
+
+// ============================================================================
 // ПРОЗРАЧНОЕ ПЕРЕНАПРАВЛЕНИЕ ВСЕХ ЗАГРУЗОК И ОЧЕРЕДЕЙ НА СЕРВЕР 2 (UPLOAD WORKER)
 // ============================================================================
 app.all('/api/manga-hub', forwardToUploadWorker);
@@ -2576,5 +2636,5 @@ app.use((err, _req, res, _next) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`[Server 1 Main] Listening on port ${PORT} | TG bots: ${TG_ACTIVE_BOTS.length} | Worker: ${UPLOAD_WORKER_URL || 'not configured'}`);
+  console.log(`[Server 1 Main] Listening on port ${PORT} | TG bots: ${TG_ACTIVE_BOTS.length} | Worker: ${UPLOAD_WORKER_URL || 'not configured'} | BrowserProxy: ${BROWSER_PROXY_URL || 'not configured'}`);
 });
