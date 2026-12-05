@@ -2750,7 +2750,7 @@ async function ensureModerationReportsTable() {
 app.get('/api/moderation-reports', async (_req, res) => {
   try {
     await ensureModerationReportsTable();
-    const q = await pool.query('SELECT * FROM public.moderation_reports ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT 200');
+    const q = await pool.query(`SELECT * FROM public.moderation_reports ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT 200`);
     return res.json({ success: true, reports: q.rows });
   } catch (err) {
     console.error('GET /api/moderation-reports:', err);
