@@ -915,13 +915,29 @@ async function syncUserAndProfileRecord(baseRec, plainPassword) {
 
   let savedProfileRow = null;
   try {
+    if (!global.__mcityProfilesEmailColChecked) {
+      global.__mcityProfilesEmailColChecked = true;
+      await pool.query(`ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS email TEXT`).catch(() => {});
+    }
     const pRes = await pool.query(
       `INSERT INTO public.profiles (id, nickname, email, avatar_url, banner_url, bio, favorite_titles, equipped_avatar_frame, avatar_frame_shape, cards, showcase) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::jsonb) ON CONFLICT (id) DO UPDATE SET nickname = EXCLUDED.nickname, email = COALESCE(NULLIF(EXCLUDED.email, ''), public.profiles.email), avatar_url = EXCLUDED.avatar_url, banner_url = EXCLUDED.banner_url, bio = EXCLUDED.bio, favorite_titles = EXCLUDED.favorite_titles, equipped_avatar_frame = EXCLUDED.equipped_avatar_frame, avatar_frame_shape = EXCLUDED.avatar_frame_shape, cards = EXCLUDED.cards, showcase = EXCLUDED.showcase RETURNING *`,
       [uid, cleanNick, cleanEmail || null, avatarUrl, bannerUrl, bio, favoriteTitles, equippedFrame, avatarShape, JSON.stringify(cardsArr), JSON.stringify(showcaseArr)]
     );
     savedProfileRow = pRes.rows[0] || null;
   } catch (e) {
-    if (e && e.code !== '42P01') {
+    if (e && e.code === '42703') {
+      try {
+        const pResFallback = await pool.query(
+          `INSERT INTO public.profiles (id, nickname, avatar_url, banner_url, bio, favorite_titles, equipped_avatar_frame, avatar_frame_shape, cards, showcase) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb) ON CONFLICT (id) DO UPDATE SET nickname = EXCLUDED.nickname, avatar_url = EXCLUDED.avatar_url, banner_url = EXCLUDED.banner_url, bio = EXCLUDED.bio, favorite_titles = EXCLUDED.favorite_titles, equipped_avatar_frame = EXCLUDED.equipped_avatar_frame, avatar_frame_shape = EXCLUDED.avatar_frame_shape, cards = EXCLUDED.cards, showcase = EXCLUDED.showcase RETURNING *`,
+          [uid, cleanNick, avatarUrl, bannerUrl, bio, favoriteTitles, equippedFrame, avatarShape, JSON.stringify(cardsArr), JSON.stringify(showcaseArr)]
+        );
+        savedProfileRow = pResFallback.rows[0] || null;
+      } catch (e2) {
+        if (e2 && e2.code !== '42P01') {
+          console.warn('syncUserAndProfileRecord profiles fallback upsert:', e2.message || e2);
+        }
+      }
+    } else if (e && e.code !== '42P01') {
       console.warn('syncUserAndProfileRecord profiles upsert:', e.message || e);
     }
   }
@@ -2539,6 +2555,32 @@ app.post('/api/db/query', async (req, res) => {
       return res.json({ data: null, error: errObj });
     }
 
+    if (table === 'mangas' && action === 'select' && Array.isArray(parsedJson) && parsedJson.length > 0) {
+      try {
+        const cntRes = await pool.query('SELECT manga_id::text AS mid, COUNT(*)::int AS cnt FROM public.chapters GROUP BY manga_id::text');
+        const countMap = new Map(cntRes.rows.map((r) => [String(r.mid), Number(r.cnt || 0)]));
+        const mismatched = [];
+        for (const row of parsedJson) {
+          if (!row || !row.id) continue;
+          const mid = String(row.id);
+          const realCnt = countMap.get(mid) || 0;
+          if (Number(row.chapters_count || 0) !== realCnt) {
+            row.chapters_count = realCnt;
+            mismatched.push({ id: mid, cnt: realCnt });
+          }
+        }
+        if (mismatched.length > 0) {
+          setImmediate(() => {
+            Promise.allSettled(
+              mismatched.slice(0, 80).map((it) =>
+                pool.query('UPDATE public.mangas SET chapters_count = $2 WHERE id::text = $1', [it.id, it.cnt])
+              )
+            ).catch(() => {});
+          });
+        }
+      } catch (_) {}
+    }
+
     if (body.maybeSingle && Array.isArray(parsedJson)) {
       return res.json({ data: parsedJson[0] || null, error: null });
     }
@@ -2682,6 +2724,92 @@ app.post('/api/import-chapter', async (req, res) => {
 // ============================================================================
 // ПРОЗРАЧНОЕ ПЕРЕНАПРАВЛЕНИЕ ВСЕХ ЗАГРУЗОК И ОЧЕРЕДЕЙ НА СЕРВЕР 2 (UPLOAD WORKER)
 // ============================================================================
+// --- Обращения пользователей к модерации из читалки ---
+let moderationReportsTableInit = null;
+async function ensureModerationReportsTable() {
+  if (!moderationReportsTableInit) {
+    moderationReportsTableInit = pool.query(`
+      CREATE TABLE IF NOT EXISTS public.moderation_reports (
+        id TEXT PRIMARY KEY,
+        manga_id TEXT NOT NULL,
+        manga_title TEXT NOT NULL DEFAULT '',
+        chapter_number INTEGER NOT NULL DEFAULT 1,
+        chapter_title TEXT NOT NULL DEFAULT '',
+        message TEXT NOT NULL,
+        user_id TEXT DEFAULT '',
+        user_nickname TEXT DEFAULT 'Гость',
+        status TEXT NOT NULL DEFAULT 'open',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS moderation_reports_created_idx ON public.moderation_reports(created_at DESC);
+    `).catch((err) => { moderationReportsTableInit = null; throw err; });
+  }
+  await moderationReportsTableInit;
+}
+
+app.get('/api/moderation-reports', async (_req, res) => {
+  try {
+    await ensureModerationReportsTable();
+    const q = await pool.query('SELECT * FROM public.moderation_reports ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT 200');
+    return res.json({ success: true, reports: q.rows });
+  } catch (err) {
+    console.error('GET /api/moderation-reports:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка загрузки обращений' });
+  }
+});
+
+app.post('/api/moderation-reports', async (req, res) => {
+  try {
+    await ensureModerationReportsTable();
+    const body = req.body || {};
+    const mangaId = String(body.mangaId || body.manga_id || '').trim();
+    const mangaTitle = String(body.mangaTitle || body.manga_title || '').trim().slice(0, 200);
+    const chapterNumber = Math.max(0, Number(body.chapterNumber ?? body.chapter_number ?? 1) || 1);
+    const chapterTitle = String(body.chapterTitle || body.chapter_title || `Глава ${chapterNumber}`).trim().slice(0, 160);
+    const message = String(body.message || '').trim().slice(0, 100);
+    const userId = String(body.userId || body.user_id || '').trim().slice(0, 120);
+    const userNickname = String(body.userNickname || body.user_nickname || 'Гость').trim().slice(0, 80);
+
+    if (!mangaId) return res.status(400).json({ success: false, error: 'Не указан тайтл' });
+    if (!message) return res.status(400).json({ success: false, error: 'Введите текст сообщения' });
+
+    const id = 'rep_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
+    const ins = await pool.query(
+      `INSERT INTO public.moderation_reports (id, manga_id, manga_title, chapter_number, chapter_title, message, user_id, user_nickname, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open')
+       RETURNING *`,
+      [id, mangaId, mangaTitle, chapterNumber, chapterTitle, message, userId, userNickname]
+    );
+    return res.json({ success: true, report: ins.rows[0] });
+  } catch (err) {
+    console.error('POST /api/moderation-reports:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка отправки обращения' });
+  }
+});
+
+app.patch('/api/moderation-reports/:id', async (req, res) => {
+  try {
+    await ensureModerationReportsTable();
+    const id = String(req.params.id || '').trim();
+    const status = String(req.body?.status || 'resolved').trim() === 'open' ? 'open' : 'resolved';
+    const upd = await pool.query('UPDATE public.moderation_reports SET status = $2 WHERE id = $1 RETURNING *', [id, status]);
+    return res.json({ success: true, report: upd.rows[0] || null });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка обновления статуса' });
+  }
+});
+
+app.delete('/api/moderation-reports/:id', async (req, res) => {
+  try {
+    await ensureModerationReportsTable();
+    const id = String(req.params.id || '').trim();
+    await pool.query('DELETE FROM public.moderation_reports WHERE id = $1', [id]);
+    return res.json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message || 'Ошибка удаления обращения' });
+  }
+});
+
 app.all('/api/manga-hub', forwardToUploadWorker);
 app.all('/api/manga-hub/*', forwardToUploadWorker);
 app.all('/api/admin/vk-import', forwardToUploadWorker);
