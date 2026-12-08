@@ -51,6 +51,7 @@ app.get('/banners/default.png', (_req, res) => {
 const ALLOWED_MIMES = {
   'image/gif': 'gif',
   'image/webp': 'image',
+  'image/avif': 'image',
   'image/png': 'image',
   'image/jpeg': 'image',
   'video/mp4': 'video',
@@ -531,6 +532,7 @@ app.post('/api/upload-page', async (req, res) => {
     let safeName = path.basename(String(fileName || `media_${Date.now()}.png`)).replace(/[^a-zA-Z0-9._-]/g, '_');
     if (parsed.mimeType === 'image/png' && !/\.png$/i.test(safeName)) safeName = `${safeName}.png`;
     else if (parsed.mimeType === 'image/webp' && !/\.webp$/i.test(safeName)) safeName = `${safeName}.webp`;
+    else if (parsed.mimeType === 'image/avif' && !/\.avif$/i.test(safeName)) safeName = `${safeName}.avif`;
 
     const shouldSendAsDocument =
       Boolean(asDocument || sendAsDocument) ||
@@ -665,6 +667,7 @@ app.get('/api/proxy-image', async (req, res) => {
       const extMimeMap = {
         '.png': 'image/png',
         '.webp': 'image/webp',
+        '.avif': 'image/avif',
         '.gif': 'image/gif',
         '.jpg': 'image/jpeg',
         '.jpeg': 'image/jpeg',
@@ -1090,13 +1093,6 @@ app.get('/api/user', async (req, res) => {
         pub.purchasedShapes = inv.purchasedShapes;
         pub.purchasedBgs = inv.purchasedBgs;
         pub.equippedProfileBgId = inv.equippedProfileBgId;
-      }
-    } catch (_) {}
-    try {
-      const bmRec = await getUserBookmarksRecord(pub.id || pub.userId);
-      if (bmRec) {
-        pub.favorites = bmRec.favorites;
-        pub.bookmarkCategories = bmRec.categories;
       }
     } catch (_) {}
     return res.json({ success: true, user: pub });
@@ -1576,240 +1572,6 @@ app.post('/api/auth/reset-password', async (req, res) => {
   } catch (err) {
     console.error('POST /api/auth/reset-password:', err);
     return res.status(500).json({ success: false, error: 'Ошибка смены пароля' });
-  }
-});
-
-// --- Синхронизация закладок пользователей через БД (public.user_bookmarks) ---
-let userBookmarksTableReady = false;
-async function ensureUserBookmarksTable() {
-  if (userBookmarksTableReady) return;
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS public.user_bookmarks (
-      user_id TEXT NOT NULL,
-      manga_id TEXT NOT NULL,
-      category TEXT NOT NULL DEFAULT 'Читаю',
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      PRIMARY KEY (user_id, manga_id)
-    )
-  `);
-  await pool.query(`
-    CREATE INDEX IF NOT EXISTS idx_user_bookmarks_user_updated
-    ON public.user_bookmarks (user_id, updated_at DESC)
-  `);
-  userBookmarksTableReady = true;
-}
-
-const VALID_BOOKMARK_CATEGORIES = new Set(['Читаю', 'В планах', 'Прочитано', 'Брошено']);
-function normalizeBookmarkCategory(cat) {
-  const s = String(cat || '').trim();
-  return VALID_BOOKMARK_CATEGORIES.has(s) ? s : 'Читаю';
-}
-
-async function getUserBookmarksRecord(userId) {
-  const uid = String(userId || '').trim();
-  if (!uid || uid === 'guest' || uid === 'default_user') {
-    return { userId: uid, favorites: [], categories: {}, bookmarks: [] };
-  }
-  await ensureUserBookmarksTable();
-  const { rows } = await pool.query(
-    `SELECT manga_id, category, created_at, updated_at
-     FROM public.user_bookmarks
-     WHERE user_id = $1
-     ORDER BY updated_at DESC, created_at DESC`,
-    [uid]
-  );
-
-  // Одноразовая мягкая миграция из legacy-колонки profiles.favorites, если user_bookmarks пуста
-  if (rows.length === 0) {
-    try {
-      const legacy = await safeSelectOne(
-        'SELECT favorites FROM public.profiles WHERE id::text = $1 LIMIT 1',
-        [uid],
-        'profiles'
-      );
-      if (legacy && Array.isArray(legacy.favorites) && legacy.favorites.length > 0) {
-        const cleanIds = Array.from(new Set(legacy.favorites.map((x) => String(x || '').trim()).filter(Boolean)));
-        for (const mid of cleanIds) {
-          await pool.query(
-            `INSERT INTO public.user_bookmarks (user_id, manga_id, category, created_at, updated_at)
-             VALUES ($1, $2, 'Читаю', NOW(), NOW())
-             ON CONFLICT (user_id, manga_id) DO NOTHING`,
-            [uid, mid]
-          );
-        }
-        const migrated = await pool.query(
-          `SELECT manga_id, category, created_at, updated_at
-           FROM public.user_bookmarks
-           WHERE user_id = $1
-           ORDER BY updated_at DESC, created_at DESC`,
-          [uid]
-        );
-        rows.push(...migrated.rows);
-      }
-    } catch (_) {}
-  }
-
-  const favorites = [];
-  const categories = {};
-  const bookmarks = [];
-  for (const r of rows) {
-    const mid = String(r.manga_id || '').trim();
-    if (!mid) continue;
-    const cat = normalizeBookmarkCategory(r.category);
-    favorites.push(mid);
-    categories[mid] = cat;
-    bookmarks.push({
-      mangaId: mid,
-      category: cat,
-      createdAt: r.created_at ? new Date(r.created_at).toISOString() : null,
-      updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : null,
-    });
-  }
-  return { userId: uid, favorites, categories, bookmarks };
-}
-
-app.get('/api/bookmarks/:userId', async (req, res) => {
-  try {
-    const uid = String(req.params.userId || '').trim();
-    if (!uid || uid === 'guest' || uid === 'default_user') {
-      return res.json({ success: true, userId: uid, favorites: [], categories: {}, bookmarks: [] });
-    }
-    const rec = await getUserBookmarksRecord(uid);
-    return res.json({ success: true, ...rec });
-  } catch (err) {
-    console.error('GET /api/bookmarks/:userId:', err);
-    return res.status(500).json({ success: false, error: 'Ошибка загрузки закладок из БД' });
-  }
-});
-
-app.put('/api/bookmarks/:userId', async (req, res) => {
-  try {
-    const uid = String(req.params.userId || '').trim();
-    if (!uid || uid === 'guest' || uid === 'default_user') {
-      return res.status(400).json({ success: false, error: 'Некорректный userId' });
-    }
-    await ensureUserBookmarksTable();
-    const body = req.body || {};
-    const rawFavs = Array.isArray(body.favorites) ? body.favorites : [];
-    const catsMap = body.categories && typeof body.categories === 'object' ? body.categories : {};
-    const cleanIds = Array.from(new Set(rawFavs.map((x) => String(x || '').trim()).filter(Boolean)));
-
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      if (cleanIds.length === 0) {
-        await client.query('DELETE FROM public.user_bookmarks WHERE user_id = $1', [uid]);
-      } else {
-        await client.query(
-          'DELETE FROM public.user_bookmarks WHERE user_id = $1 AND NOT (manga_id = ANY($2::text[]))',
-          [uid, cleanIds]
-        );
-        for (const mid of cleanIds) {
-          const cat = normalizeBookmarkCategory(catsMap[mid]);
-          await client.query(
-            `INSERT INTO public.user_bookmarks (user_id, manga_id, category, created_at, updated_at)
-             VALUES ($1, $2, $3, NOW(), NOW())
-             ON CONFLICT (user_id, manga_id)
-             DO UPDATE SET category = EXCLUDED.category, updated_at = NOW()`,
-            [uid, mid, cat]
-          );
-        }
-      }
-      await client.query('COMMIT');
-    } catch (txErr) {
-      await client.query('ROLLBACK').catch(() => {});
-      throw txErr;
-    } finally {
-      client.release();
-    }
-
-    const rec = await getUserBookmarksRecord(uid);
-    return res.json({ success: true, ...rec });
-  } catch (err) {
-    console.error('PUT /api/bookmarks/:userId:', err);
-    return res.status(500).json({ success: false, error: 'Ошибка синхронизации закладок в БД' });
-  }
-});
-
-app.post('/api/bookmarks/:userId/toggle', async (req, res) => {
-  try {
-    const uid = String(req.params.userId || '').trim();
-    const body = req.body || {};
-    const mangaId = String(body.mangaId || body.manga_id || '').trim();
-    const action = String(body.action || '').trim().toLowerCase();
-    const category = normalizeBookmarkCategory(body.category);
-
-    if (!uid || uid === 'guest' || uid === 'default_user' || !mangaId) {
-      return res.status(400).json({ success: false, error: 'Не указаны userId или mangaId' });
-    }
-    await ensureUserBookmarksTable();
-
-    if (action === 'remove' || action === 'delete') {
-      await pool.query(
-        'DELETE FROM public.user_bookmarks WHERE user_id = $1 AND manga_id = $2',
-        [uid, mangaId]
-      );
-    } else if (action === 'add' || action === 'upsert') {
-      await pool.query(
-        `INSERT INTO public.user_bookmarks (user_id, manga_id, category, created_at, updated_at)
-         VALUES ($1, $2, $3, NOW(), NOW())
-         ON CONFLICT (user_id, manga_id)
-         DO UPDATE SET category = EXCLUDED.category, updated_at = NOW()`,
-        [uid, mangaId, category]
-      );
-    } else {
-      const exists = await pool.query(
-        'SELECT 1 FROM public.user_bookmarks WHERE user_id = $1 AND manga_id = $2 LIMIT 1',
-        [uid, mangaId]
-      );
-      if (exists.rows.length > 0) {
-        await pool.query(
-          'DELETE FROM public.user_bookmarks WHERE user_id = $1 AND manga_id = $2',
-          [uid, mangaId]
-        );
-      } else {
-        await pool.query(
-          `INSERT INTO public.user_bookmarks (user_id, manga_id, category, created_at, updated_at)
-           VALUES ($1, $2, $3, NOW(), NOW())`,
-          [uid, mangaId, category]
-        );
-      }
-    }
-
-    const rec = await getUserBookmarksRecord(uid);
-    return res.json({ success: true, ...rec });
-  } catch (err) {
-    console.error('POST /api/bookmarks/:userId/toggle:', err);
-    return res.status(500).json({ success: false, error: 'Ошибка обновления закладки в БД' });
-  }
-});
-
-app.patch('/api/bookmarks/:userId/category', async (req, res) => {
-  try {
-    const uid = String(req.params.userId || '').trim();
-    const body = req.body || {};
-    const mangaId = String(body.mangaId || body.manga_id || '').trim();
-    const category = normalizeBookmarkCategory(body.category);
-
-    if (!uid || uid === 'guest' || uid === 'default_user' || !mangaId) {
-      return res.status(400).json({ success: false, error: 'Не указаны userId или mangaId' });
-    }
-    await ensureUserBookmarksTable();
-
-    await pool.query(
-      `INSERT INTO public.user_bookmarks (user_id, manga_id, category, created_at, updated_at)
-       VALUES ($1, $2, $3, NOW(), NOW())
-       ON CONFLICT (user_id, manga_id)
-       DO UPDATE SET category = EXCLUDED.category, updated_at = NOW()`,
-      [uid, mangaId, category]
-    );
-
-    const rec = await getUserBookmarksRecord(uid);
-    return res.json({ success: true, ...rec });
-  } catch (err) {
-    console.error('PATCH /api/bookmarks/:userId/category:', err);
-    return res.status(500).json({ success: false, error: 'Ошибка обновления категории закладки' });
   }
 });
 
@@ -2655,7 +2417,6 @@ const ALLOWED_SUPABASE_TABLES = new Set([
   'users',
   'user_coins',
   'user_gifts',
-  'user_bookmarks',
   'avatar_frames',
   'profile_achievements',
   'profile_badges',
