@@ -2430,7 +2430,6 @@ const ALLOWED_SUPABASE_TABLES = new Set([
   'shop_banner',
   'jester_stage_animations',
   'manga_comments',
-  'user_bookmarks',
 ]);
 
 function buildPostgrestFilterString(filters) {
@@ -2458,42 +2457,6 @@ function buildPostgrestFilterString(filters) {
   }
   return parts.join('&');
 }
-
-app.get('/api/bookmarks/:userId', async (req, res) => {
-  try {
-    const uid = String(req.params.userId || '').trim();
-    if (!uid) return res.json({ success: true, favorites: [], categories: {} });
-    if (!SUPABASE_GATEWAY_URL || !SUPABASE_GATEWAY_KEY) {
-      return res.json({ success: true, favorites: [], categories: {} });
-    }
-    const qs = `select=${encodeURIComponent('manga_id,category,updated_at')}&user_id=eq.${encodeURIComponent(uid)}&order=${encodeURIComponent('updated_at.desc')}`;
-    const upstream = await fetch(`${SUPABASE_GATEWAY_URL}/rest/v1/user_bookmarks?${qs}`, {
-      headers: {
-        apikey: SUPABASE_GATEWAY_KEY,
-        Authorization: `Bearer ${SUPABASE_GATEWAY_KEY}`,
-        Accept: 'application/json',
-      },
-    });
-    if (!upstream.ok) {
-      return res.json({ success: true, favorites: [], categories: {} });
-    }
-    const rows = await upstream.json().catch(() => []);
-    const favorites = [];
-    const categories = {};
-    if (Array.isArray(rows)) {
-      for (const r of rows) {
-        const mid = String(r?.manga_id || '').trim();
-        if (!mid) continue;
-        if (!favorites.includes(mid)) favorites.push(mid);
-        categories[mid] = r.category || 'Читаю';
-      }
-    }
-    return res.json({ success: true, favorites, categories });
-  } catch (err) {
-    console.warn('GET /api/bookmarks/:userId:', err.message || err);
-    return res.json({ success: true, favorites: [], categories: {} });
-  }
-});
 
 app.post('/api/db/query', async (req, res) => {
   try {
@@ -2523,6 +2486,15 @@ app.post('/api/db/query', async (req, res) => {
     if (body.limit !== undefined && body.limit !== null) {
       const lim = Math.max(1, Math.min(500, Number(body.limit) || 100));
       queryParts.push(`limit=${lim}`);
+    }
+    if (action === 'upsert') {
+      const rawConflict = String(body.onConflict || body.on_conflict || '').trim();
+      const conflictCols = rawConflict
+        ? rawConflict.replace(/[^a-zA-Z0-9_,.-]/g, '')
+        : (table === 'chapters' ? 'manga_id,chapter_number' : (table === 'mangas' ? 'id' : ''));
+      if (conflictCols) {
+        queryParts.push(`on_conflict=${encodeURIComponent(conflictCols)}`);
+      }
     }
 
     const qs = queryParts.length > 0 ? `?${queryParts.join('&')}` : '';
@@ -2585,6 +2557,28 @@ app.post('/api/db/query', async (req, res) => {
     }
 
     if (!upstream.ok) {
+      if (table === 'chapters' && action === 'insert' && (upstream.status === 409 || /unique_manga_chapter|duplicate key/i.test(rawText))) {
+        const upsertQs = [...queryParts.filter((p) => !p.startsWith('on_conflict=')), `on_conflict=${encodeURIComponent('manga_id,chapter_number')}`].join('&');
+        const upsertEndpoint = `${SUPABASE_GATEWAY_URL}/rest/v1/chapters?${upsertQs}`;
+        const upsertHeaders = {
+          ...headers,
+          Prefer: ['resolution=merge-duplicates', ...(body.select ? ['return=representation'] : [])].join(','),
+        };
+        const retryUp = await fetch(upsertEndpoint, {
+          method: 'POST',
+          headers: upsertHeaders,
+          body: requestBody,
+        });
+        const retryText = await retryUp.text();
+        let retryJson = null;
+        try { retryJson = retryText ? JSON.parse(retryText) : null; } catch (_) { retryJson = retryText; }
+        if (retryUp.ok) {
+          if (body.maybeSingle && Array.isArray(retryJson)) {
+            return res.json({ data: retryJson[0] || null, error: null });
+          }
+          return res.json({ data: retryJson, error: null });
+        }
+      }
       if (body.maybeSingle && upstream.status === 406) {
         return res.json({ data: null, error: null });
       }
