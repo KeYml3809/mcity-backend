@@ -912,6 +912,12 @@ async function syncUserAndProfileRecord(baseRec, plainPassword) {
       [uid, username, cleanEmail, passwordHash, avatarUrl, bannerUrl, role, likesCount, cleanNick, publicId, JSON.stringify(cardsArr)]
     );
     savedUserRow = uRes.rows[0] || null;
+    if (cleanEmail) {
+      await pool.query(
+        `UPDATE public.users SET nickname = $1 WHERE lower(email) = $2 AND id::text <> $3`,
+        [cleanNick, cleanEmail, uid]
+      ).catch(() => {});
+    }
   } catch (e) {
     console.warn('syncUserAndProfileRecord users upsert:', e.message || e);
   }
