@@ -472,7 +472,7 @@ async function forwardToUploadWorker(req, res) {
   }
 
   const targetUrl = `${UPLOAD_WORKER_URL}${req.originalUrl}`;
-  const isLongTask = /\/(?:social-import|vk-import|yamiko-import|repair-chapters|cleanup-non-russian|check-now)/i.test(req.originalUrl);
+  const isLongTask = /\/(?:social-import|vk-import|yamiko-import|verify-chapter|repair-chapters|cleanup-non-russian|check-now)/i.test(req.originalUrl);
   const timeoutMs = isLongTask ? 180000 : 45000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
