@@ -2447,6 +2447,7 @@ const ALLOWED_SUPABASE_TABLES = new Set([
   'manga_comments',
   'site_settings',
   'settings',
+  'card_frame_configs',
 ]);
 
 function buildPostgrestFilterString(filters) {
