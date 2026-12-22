@@ -92,7 +92,16 @@ function uploadBannerMiddleware(req, res, next) {
   });
 }
 
-// --- Проверка статуса сервиса ---
+// --- Проверка статуса сервиса (/api/health и /health) ---
+app.get('/api/health', async (_req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ ok: true, ts: Date.now(), role: 'main-site' });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: 'Database connection error' });
+  }
+});
+
 app.get('/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
@@ -2436,6 +2445,8 @@ const ALLOWED_SUPABASE_TABLES = new Set([
   'shop_banner',
   'jester_stage_animations',
   'manga_comments',
+  'site_settings',
+  'settings',
 ]);
 
 function buildPostgrestFilterString(filters) {
